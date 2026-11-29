@@ -135,8 +135,7 @@ fn neighbour(doc: &Document, id: usize, forward: bool) -> Result<Option<usize>> 
     let index = siblings.iter().position(|&s| s == id).unwrap();
     Ok(if forward { siblings.get(index + 1).copied() } else { index.checked_sub(1).map(|i| siblings[i]) })
 }
-/// Paragraph texts as the story holds them: a paragraph followed by another ends in the `\n` that separates them, so
-/// the diff sees paragraph marks as tokens and the tracked replacement splits and joins accordingly.
+/// Paragraph texts as the story holds them: a paragraph followed by another ends in the `\n` that separates them, so the diff sees paragraph marks as tokens and the tracked replacement splits and joins accordingly.
 fn tokens(doc: &Document, paragraphs: &[usize]) -> Result<String> {
     let mut result = String::new();
     for &id in paragraphs {
@@ -313,8 +312,7 @@ fn run_formatting(doc: &Document, group: &[(usize, usize)], revised: &Document) 
     }
     Ok(result)
 }
-/// Compare paragraph and run properties, and field instructions, between the result's current-view paragraphs and the
-/// revised paragraphs they now equal in text.
+/// Compare paragraph and run properties, and field instructions, between the result's current-view paragraphs and the revised paragraphs they now equal in text.
 fn pair_properties(
     doc: &mut Document, scope: usize, region: &Region, scratches: &mut [Document], len: usize, trailing: bool, metadata: &mut Metadata) -> Result<()> {
     if region.new.is_empty() { return Ok(()); }
@@ -331,8 +329,7 @@ fn pair_properties(
     }
     Ok(())
 }
-/// Keep both bookmark locations under distinct IDs. Original markers become deletions, so resolving the revisions
-/// selects the right location without losing the information needed for rejection.
+/// Keep both bookmark locations under distinct IDs. Original markers become deletions, so resolving the revisions selects the right location without losing the information needed for rejection.
 fn settle_bookmarks(doc: &mut Document, scope: usize, metadata: &mut Metadata) -> Result<()> {
     let markers = doc.descendants(scope)?.filter(|&id| matches!(text::name(doc, id), Some("bookmarkStart" | "bookmarkEnd"))).collect::<Vec<_>>();
     let inserted = |id: usize| std::iter::successors(Some(id), |&id| doc.node(id).ok()?.parent).any(|id| text::name(doc, id) == Some("ins"));

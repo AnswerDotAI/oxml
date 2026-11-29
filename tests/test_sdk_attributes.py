@@ -1,7 +1,6 @@
 """Adapted from SDK test/DocumentFormat.OpenXml.Tests/ofapiTest/OpenXmlValidatorTest.cs.
 
-Parameter IDs name the upstream tests; retain their outcomes, not .NET error wording.
-SDK MIT notice: python/oxml/SDK-LICENSE. Every group pairs valid and invalid inputs.
+Parameter IDs name the upstream tests; retain their outcomes, not .NET error wording. SDK MIT notice: python/oxml/SDK-LICENSE. Every group pairs valid and invalid inputs.
 """
 import pytest
 from oxml import E, Tree, e, w

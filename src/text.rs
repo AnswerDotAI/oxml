@@ -397,8 +397,7 @@ pub fn expand_link(doc: &mut Document, hyperlink: usize, url: Option<&str>) -> R
     complex_field(doc, parent, index, &instruction, &[], content)?;
     doc.remove(hyperlink)
 }
-/// How a boundary at an offset relates to zero-width markers there: an insertion goes before a bookmark's or field's
-/// opening marker, a cut inside a field's result stays between its markers, and a whole-field cut takes the markers.
+/// How a boundary at an offset relates to zero-width markers there: an insertion goes before a bookmark's or field's opening marker, a cut inside a field's result stays between its markers, and a whole-field cut takes the markers.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cut { Insertion, Inside, Whole }
 pub fn boundary(doc: &mut Document, paragraph_id: usize, offset: usize, cut: Cut) -> Result<usize> {
