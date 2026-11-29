@@ -1,5 +1,7 @@
 """Namespace-bound XML expression builders (`E`, `e`) and Word simple fields (`field`).
 
+`e` is an `E('w', attr_ns='w')` factory that builds detached WordprocessingML `XML` expressions (`e.p(...)`, `e.tcW(type='dxa', w=2400)`). Instantiate `E('a')` or `E(ns=bindings)` for other namespaces.
+
 ```{python}
 assert b'<w:jc w:val="center"' in e.p(e.pPr(e.jc(val='center')), e.r(e.t('Title'))).bytes()
 ```

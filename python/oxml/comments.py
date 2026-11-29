@@ -39,9 +39,11 @@ class Comment:
     @property
     def resolved(self): return self._native.resolved
     def resolve(self, value=True):
+        "Set resolved state to `value` and return `self`."
         self._native.resolve(value)
         return self
     def reply(self, text, author, *, initials='', date=None):
+        "Add a nested plain-text reply to this comment (`date` must be timezone-aware if given)."
         return Comment(self.comments, self._native.reply(text, author, initials, lexical(date)))
     def delete(self):
         "Delete this comment and its reply subtree, returning how many comments were removed."

@@ -1,4 +1,7 @@
-"Open, build, inspect, validate, and save WordprocessingML packages and parts; unchanged saves return original bytes verbatim."
+"""Open, build, inspect, validate, and save WordprocessingML packages and parts.
+
+Use `Document.open`, `Document.from_bytes`, or `Document.new` to load or create a `.docx`, and `save` (writes atomically) or `bytes` to serialize. Unchanged saves return the original package bytes verbatim, and edited saves retain untouched parts.
+"""
 # - order: 1
 # - title: Documents and packages
 import json
@@ -59,8 +62,12 @@ class Document:
     def settings(self):
         from .settings import Settings
         return Settings(self)
-    def bytes(self): return self.package.bytes()
-    def save(self, path): self.package.save(path)
+    def bytes(self):
+        "Serialize the package to `.docx` bytes (original bytes verbatim when unmodified)."
+        return self.package.bytes()
+    def save(self, path):
+        "Write the `.docx` package atomically to `path`."
+        self.package.save(path)
     def set_custom_xml(self, item_id:str, data:bytes, *, schema_uri:str=None):
         "Set a native custom XML datastore by GUID, retaining other stores and existing properties."
         return Part(self.package._native.set_custom_xml(item_id, data, schema_uri))
@@ -103,7 +110,9 @@ class Package:
     def add_part(self, uri, content_type, data): return Part(self._native.add_part(uri, content_type, data))
     def replace_part(self, uri, data): return Part(self._native.replace_part(uri, data))
     def remove_part(self, uri): self._native.remove_part(uri)
-    def relationships(self, source_uri='/'): return self._native.relationships(source_uri)
+    def relationships(self, source_uri='/'):
+        "Return relationships for `source_uri` (`'/'` for package-level relationships)."
+        return self._native.relationships(source_uri)
     def relationship_part(self, source_uri, relationship_id): return self._native.relationship_part(source_uri, relationship_id)
     def add_relationship(self, source_uri, relationship_type, target, target_mode='Internal', relationship_id=None):
         "Add an `'Internal'` or `'External'` relationship from `source_uri` to `target` and return its ID."
@@ -111,7 +120,9 @@ class Package:
     def remove_relationship(self, source_uri, relationship_id): self._native.remove_relationship(source_uri, relationship_id)
     def relationship_id(self, source_uri, target_uri): return self._native.relationship_id(source_uri, target_uri)
     def bytes(self): return self._native.bytes()
-    def save(self, path): self._native.save(str(path))
+    def save(self, path):
+        "Write the `.docx` package atomically to `path`."
+        self._native.save(str(path))
 
 class Part:
     "Live handle to one part inside an Open XML `Package`."

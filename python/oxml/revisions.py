@@ -1,5 +1,7 @@
 """Record, inspect, accept, and reject Word tracked changes (`Document.revisions`, `Revisions(story)`).
 
+Bulk `accept_all` and `reject_all` refuse unsupported revision families rather than silently skipping them.
+
 ```{python}
 from oxml import Document, e, w
 doc = Document.new()
@@ -38,8 +40,12 @@ class Revisions:
         if not self.story.element._tree.xml.same_state(target._tree.xml): raise ValueError('Target is outside this story')
         id = _core.revisions_format(self.story._native, target.node_id, _bytes(properties), author, lexical(date))
         return Revision(target._tree._element(id))
-    def accept_all(self): return _core.revisions_apply(self.story._native, True)
-    def reject_all(self): return _core.revisions_apply(self.story._native, False)
+    def accept_all(self):
+        "Accept all tracked changes in the story and return the count applied; refuses unsupported revision families."
+        return _core.revisions_apply(self.story._native, True)
+    def reject_all(self):
+        "Reject all tracked changes in the story and return the count applied; refuses unsupported revision families."
+        return _core.revisions_apply(self.story._native, False)
 
 class Revision:
     "Live view of one tracked change (`w:ins`, `w:del`, `w:rPrChange`, `w:pPrChange`); accepting or rejecting consumes its element."
@@ -55,14 +61,22 @@ class Revision:
     @property
     def text(self): return _core.revision_info(self.element._tree.xml, self.element.node_id)[0]
     @property
-    def is_boundary(self): return _core.revision_info(self.element._tree.xml, self.element.node_id)[1]
+    def is_boundary(self):
+        r"True when this revision records a tracked paragraph-break insertion or deletion (`text == '\n'`)."
+        return _core.revision_info(self.element._tree.xml, self.element.node_id)[1]
     @property
     def previous(self):
+        "Previous `w:rPr` or `w:pPr` element recorded on a property-change revision."
         ids = _core.revision_properties(self.element._tree.xml, self.element.node_id)
         return self.element._tree._element(ids[1])
     @property
     def current(self):
+        "Current `w:rPr` or `w:pPr` element for a property-change revision."
         ids = _core.revision_properties(self.element._tree.xml, self.element.node_id)
         return self.element._tree._element(ids[0])
-    def accept(self): _core.revision_apply(self.element._tree.xml, self.element.node_id, True)
-    def reject(self): _core.revision_apply(self.element._tree.xml, self.element.node_id, False)
+    def accept(self):
+        "Accept this revision in place, consuming its element."
+        _core.revision_apply(self.element._tree.xml, self.element.node_id, True)
+    def reject(self):
+        "Reject this revision in place, consuming its element."
+        _core.revision_apply(self.element._tree.xml, self.element.node_id, False)

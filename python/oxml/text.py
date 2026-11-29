@@ -1,4 +1,7 @@
-"Search and replace text across Word run boundaries using stories and Unicode code-point ranges (`Document.story`)."
+"""Search and replace text across Word run boundaries using stories and Unicode code-point ranges.
+
+`doc.story` reads the main body as continuous Unicode text across runs, and `doc.stories()` covers headers, footers, notes, and comments. Pass `view='original'` to inspect pre-revision text without accepting or rejecting tracked changes. Any XML edit makes previously captured `Range` objects stale.
+"""
 # - order: 4
 # - title: Stories and ranges
 from . import _core
@@ -8,7 +11,13 @@ __all__ = ['Story', 'Range']
 
 class Story:
     "Current or original Unicode text view of one Word story, container, or paragraph."
-    def __init__(self, element, view='current', *, part_uri=None):
+    def __init__(
+        self,
+        element,        # Live container or paragraph `Element`
+        view='current', # Text view: `'current'` (post-revision) or `'original'` (pre-revision)
+        *,
+        part_uri=None,  # Owning package part URI, when known
+    ):
         if not isinstance(element, Element): raise TypeError('Story requires a live Element')
         self._native = _core.NativeStory(element._tree.xml, element.node_id, view)
         self.element, self.part_uri = element, part_uri
@@ -22,8 +31,11 @@ class Story:
     def view(self): return self._native.view
     @property
     def text(self): return self._native.text
-    def range(self, start, end): return Range._from_native(self._native.range(start, end), self.part_uri)
+    def range(self, start, end):
+        "Return a `Range` for half-open Unicode code-point offsets `[start, end)`."
+        return Range._from_native(self._native.range(start, end), self.part_uri)
     def find(self, literal, start=0):
+        "Find the first `Range` matching `literal` at or after code-point offset `start`, or return `None`."
         native = self._native.find(literal, start)
         return None if native is None else Range._from_native(native, self.part_uri)
     def _position(self, marker):

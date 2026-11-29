@@ -37,9 +37,13 @@ class Element:
         _core.check_element_type(self._tree.xml, self._id, self.type_id)
         return self._id
     @property
-    def raw(self): return _freeze(json.loads(self._tree.xml.node(self.node_id)))
+    def raw(self):
+        "Immutable snapshot of this element's native JSON representation."
+        return _freeze(json.loads(self._tree.xml.node(self.node_id)))
     @property
-    def qname(self): return self._tree.xml.qname(self.node_id)
+    def qname(self):
+        "`(namespace_uri, local_name)` tuple for this element."
+        return self._tree.xml.qname(self.node_id)
     @property
     def children(self): return [self._tree._element(i) for i in self._tree.xml.element_children(self.node_id)]
     @property
@@ -49,7 +53,9 @@ class Element:
     @property
     def text(self): return self._tree.xml.text(self.node_id)
     @property
-    def index(self): return self._tree.xml.position(self.node_id)[1]
+    def index(self):
+        "0-based child index of this element within its parent."
+        return self._tree.xml.position(self.node_id)[1]
 
     def attribute(self, uri, local): return self._tree.xml.attribute(self.node_id, uri, local)
 
@@ -59,7 +65,9 @@ class Element:
         self._tree.xml.set_attribute_ns(self.node_id, uri, local, value, _prefixes.get(uri, ''))
 
     def remove_attribute(self, uri, local): self._tree.xml.remove_attribute(self.node_id, uri, local)
-    def insert_xml(self, index, data): return self._tree._elements(self._tree.xml.insert_xml(self.node_id, index, data))
+    def insert_xml(self, index, data):
+        "Parse raw XML `data` and insert the resulting elements at child `index`, returning their live views."
+        return self._tree._elements(self._tree.xml.insert_xml(self.node_id, index, data))
     def append_xml(self, data): return self.insert_xml(self._tree.xml.child_count(self.node_id), data)
 
     def __call__(self, expression, *, index=None):
@@ -70,6 +78,7 @@ class Element:
         return self._tree._element(ident)
 
     def elements(self, cls=None):
+        "Yield strict descendant elements in document order, filtered to typed class `cls` when given."
         return (self._tree._element(i) for i in _core.elements_of_type(self._tree.xml, cls and cls.type_id, self.node_id))
 
     def child(self, cls):
@@ -81,14 +90,18 @@ class Element:
         "Sort direct children (and every rankable descendant when `deep=True`) into Open XML schema order."
         _core.reorder_children(self._tree.xml, self.node_id, deep)
 
-    def replace(self, data): return self._tree._elements(self._tree.xml.replace_node(self.node_id, data))
+    def replace(self, data):
+        "Replace this element in its parent with parsed XML `data`, returning the new live elements."
+        return self._tree._elements(self._tree.xml.replace_node(self.node_id, data))
 
     def copy_to(self, parent, index=None):
         "Copy this XML subtree into `parent` without remapping package relationships or document-wide IDs."
         if index is None: index = parent._tree.xml.child_count(parent.node_id)
         return parent._tree._element(self._tree.xml.copy_to(self.node_id, parent._tree.xml, parent.node_id, index))
 
-    def move_to(self, parent, index): self._tree.xml.move_to(self.node_id, parent._tree.xml, parent.node_id, index)
+    def move_to(self, parent, index):
+        "Move this element to child `index` of `parent`."
+        self._tree.xml.move_to(self.node_id, parent._tree.xml, parent.node_id, index)
     def delete(self): self._tree.xml.delete(self.node_id)
     def bytes(self): return self._tree.xml.subtree_bytes(self.node_id)
     def __str__(self): return self.bytes().decode()
@@ -145,6 +158,7 @@ class Tree:
     def root(self): return self._element(self.xml.root)
 
     def elements(self, cls=Element):
+        "Yield elements in document order (including the root), filtered to typed class `cls`."
         ids = self.xml.element_ids() if cls is Element else _core.elements_of_type(self.xml, cls.type_id)
         return (self._element(i) for i in ids)
 

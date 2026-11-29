@@ -13,6 +13,7 @@ class Styles:
     def __iter__(self): return (Style(self, s) for s in _core.style_items(self.doc.package._native))
     def __getitem__(self, style_id): return Style(self, _core.style_get(self.doc.package._native, style_id))
     def find(self, name, kind=None):
+        "Find a style by stored display `name` (optionally filtered by `kind`: `'paragraph'`, `'character'`, or `'table'`), or return `None`."
         result = _core.style_find(self.doc.package._native, name, kind)
         return None if result is None else Style(self, result)
     def add(self, style_id, *, name=None, kind='paragraph', based_on=None, paragraph=(), run=()):
