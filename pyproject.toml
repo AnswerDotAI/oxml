@@ -20,6 +20,9 @@ classifiers = [
 test = ["fastws-cli>=0.0.42", "pytest"]
 dev = ["fastship>=0.0.11", "maturin>=1.0,<2.0", "oxml[test]"]
 
+[project.entry-points.nbdev]
+oxml = "oxml._modidx:d"
+
 [project.urls]
 Homepage = "https://github.com/AnswerDotAI/oxml"
 Repository = "https://github.com/AnswerDotAI/oxml"
@@ -29,13 +32,18 @@ Documentation = "https://AnswerDotAI.github.io/oxml/"
 [tool.maturin]
 python-source = "python"
 module-name = "oxml._core"
-include = [{ path = "schema/xsd/SOURCES.md", format = ["sdist", "wheel"] }]
 
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "schema/xsd/SOURCES.md" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "schema/metadata.json" }]
+
+[tool.fastws]
+dev-profile = "dev"
 
 [tool.fastship]
 branch = "main"
+
+[tool.docs]
+exclude = ["api/oxml.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

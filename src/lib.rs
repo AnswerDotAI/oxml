@@ -16,7 +16,6 @@ pub mod schema;
 pub mod tables;
 pub mod text;
 pub mod xml;
-mod xsd;
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {

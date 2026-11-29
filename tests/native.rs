@@ -28,7 +28,6 @@ fn native_edit_review_save_and_invalidate_share_one_document() -> Result<()> {
     assert_eq!(xml.edit(|doc| revisions::apply_all(doc, body, true))?, 2);
     let report = oxml::schema::analyze_tree(&xml, "Microsoft365", &Default::default(), None, false)?;
     assert_eq!(report["issues"].as_array().unwrap().len(), 0);
-    assert_eq!(report["coverage"]["xsd_roots_checked"], 1);
 
     let note = Footnotes::new(package.clone()).create(vec![])?;
     let paragraph = { let doc = xml.read()?; text::child(&doc, body, "p").unwrap() };
@@ -50,4 +49,41 @@ fn native_edit_review_save_and_invalidate_share_one_document() -> Result<()> {
     assert!(xml.read().is_err());
     assert_eq!(package.xml(&main)?.to_bytes()?, reopened.xml(&main)?.to_bytes()?);
     Ok(())
+}
+
+#[test]
+fn myers_diff_reconstructs_and_is_optimal_on_short_sequences() {
+    fn lcs(a: &[u8], b: &[u8]) -> usize {
+        let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                dp[i][j] = if a[i] == b[j] { 1 + dp[i + 1][j + 1] } else { dp[i + 1][j].max(dp[i][j + 1]) };
+            }
+        }
+        dp[0][0]
+    }
+    let mut seqs: Vec<Vec<u8>> = vec![vec![]];
+    for len in 1..=4 {
+        for mask in 0..3usize.pow(len) {
+            seqs.push((0..len).map(|i| ((mask / 3usize.pow(i)) % 3) as u8).collect());
+        }
+    }
+    seqs.extend([vec![0, 1, 2, 0, 1, 2], vec![2, 2, 1, 0, 2, 1, 0]]);
+    for a in &seqs {
+        for b in &seqs {
+            let ops = oxml::compare::myers_diff(a, b);
+            let (mut oa, mut na, mut eq, mut out) = (0, 0, 0, Vec::new());
+            for (i, op) in ops.iter().enumerate() {
+                assert_eq!((op.old.start, op.new.start), (oa, na));
+                if i > 0 { assert_ne!(ops[i - 1].equal, op.equal); }
+                if op.equal {
+                    assert_eq!(&a[op.old.clone()], &b[op.new.clone()]);
+                    eq += op.old.len();
+                }
+                out.extend_from_slice(&b[op.new.clone()]);
+                (oa, na) = (op.old.end, op.new.end);
+            }
+            assert_eq!((oa, na, out.as_slice(), eq), (a.len(), b.len(), b.as_slice(), lcs(a, b)));
+        }
+    }
 }

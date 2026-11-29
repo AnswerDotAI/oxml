@@ -1,10 +1,17 @@
-'Thin Python views and nominal classes over the native XML and schema model.'
+"""Live XML trees, typed schema element views, namespace registries, and validation reports.
+
+Query live nodes with `Tree.elements`, `Tree.count`, `Element.elements`, and `Element.child` using typed classes from `w` or `namespaces`. Calling a live `Element` (`body(e.p(...))`) attaches an expression or copies a live `Element` in Open XML schema order (pass `index=n` for an explicit slot). Invalid XML, stale node IDs, or bad indices raise `ValueError`.
+"""
+# - order: 2
+# - title: XML trees and elements
 import json, re
 from collections import Counter
 from enum import Enum
 from types import MappingProxyType, SimpleNamespace
 from fastcore.xml import XML as _Expression
 from . import _core
+
+__all__ = ['Element', 'Tree', 'Report', 'w', 'namespaces', 'namespace_uris']
 
 namespace_uris = _core.namespace_bindings()
 _prefixes = {uri: prefix for prefix, uri in namespace_uris.items()}
@@ -19,7 +26,7 @@ def _freeze(value):
     return value
 
 class Element:
-    "A nominal view of a native element; all views share the native tree's state."
+    "Live nominal view of one native XML element; all views share the owning tree's state."
     __slots__ = ('_tree', '_id')
     type_id = None
 
@@ -29,11 +36,8 @@ class Element:
     def node_id(self):
         _core.check_element_type(self._tree.xml, self._id, self.type_id)
         return self._id
-
     @property
-    def raw(self):
-        "Immutable snapshot of this one node: qname, attributes, namespace bindings and child ids"
-        return _freeze(json.loads(self._tree.xml.node(self.node_id)))
+    def raw(self): return _freeze(json.loads(self._tree.xml.node(self.node_id)))
     @property
     def qname(self): return self._tree.xml.qname(self.node_id)
     @property
@@ -43,67 +47,57 @@ class Element:
         parent = self._tree.xml.parent(self.node_id)
         return None if parent is None else self._tree._element(parent)
     @property
-    def text(self):
-        "Text of the direct text-node children, without descendant text"
-        return self._tree.xml.text(self.node_id)
+    def text(self): return self._tree.xml.text(self.node_id)
+    @property
+    def index(self): return self._tree.xml.position(self.node_id)[1]
 
     def attribute(self, uri, local): return self._tree.xml.attribute(self.node_id, uri, local)
+
     def set_attribute(self, uri, local, value, prefix=None):
-        "Set an attribute; an unbound `uri` is declared with `prefix`, or else with the SDK's prefix for it"
+        "Set an attribute; an unbound `uri` is declared with `prefix`, or else with the SDK's prefix for it."
         if prefix or not uri: return self._tree.xml.set_attribute(self.node_id, uri, local, value, prefix)
         self._tree.xml.set_attribute_ns(self.node_id, uri, local, value, _prefixes.get(uri, ''))
+
     def remove_attribute(self, uri, local): self._tree.xml.remove_attribute(self.node_id, uri, local)
-
     def insert_xml(self, index, data): return self._tree._elements(self._tree.xml.insert_xml(self.node_id, index, data))
-
     def append_xml(self, data): return self.insert_xml(self._tree.xml.child_count(self.node_id), data)
 
     def __call__(self, expression, *, index=None):
-        "Attach an expression or copy an element; use schema order unless index is explicit."
+        "Attach an expression or copy an element; uses schema order unless `index` is explicit."
         if not isinstance(expression, (_Expression, Element)): raise TypeError('Expected an XML expression or Element')
         if isinstance(expression, Element): ident = self._tree.xml.attach_element(self.node_id, expression._tree.xml, expression.node_id, index)
         else: ident = self._tree.xml.attach_xml(self.node_id, expression.bytes(), index)
         return self._tree._element(ident)
 
-    def reorder(self, deep=False):
-        "Sort the children into schema order, keeping their relative order within a slot; `deep` also sorts every descendant that can be ranked"
-        _core.reorder_children(self._tree.xml, self.node_id, deep)
+    def elements(self, cls=None):
+        return (self._tree._element(i) for i in _core.elements_of_type(self._tree.xml, cls and cls.type_id, self.node_id))
 
     def child(self, cls):
-        "The direct child of type `cls`, or None; more than one is an error"
+        "Return the single direct child of type `cls`, or `None`; raises `ValueError` if more than one exists."
         ident = _core.child_of_type(self._tree.xml, self.node_id, cls.type_id)
         return None if ident is None else self._tree._element(ident)
 
-    def delete(self): self._tree.xml.delete(self.node_id)
+    def reorder(self, deep=False):
+        "Sort direct children (and every rankable descendant when `deep=True`) into Open XML schema order."
+        _core.reorder_children(self._tree.xml, self.node_id, deep)
+
     def replace(self, data): return self._tree._elements(self._tree.xml.replace_node(self.node_id, data))
 
-    def move_to(self, parent, index): self._tree.xml.move_to(self.node_id, parent._tree.xml, parent.node_id, index)
-
     def copy_to(self, parent, index=None):
-        "Copy XML, without remapping package relationships or document-wide IDs."
+        "Copy this XML subtree into `parent` without remapping package relationships or document-wide IDs."
         if index is None: index = parent._tree.xml.child_count(parent.node_id)
         return parent._tree._element(self._tree.xml.copy_to(self.node_id, parent._tree.xml, parent.node_id, index))
 
-    @property
-    def index(self): return self._tree.xml.position(self.node_id)[1]
-
-    def elements(self, cls=None):
-        "Typed views of descendants, like `Tree.elements` but within this element"
-        return (self._tree._element(i) for i in _core.elements_of_type(self._tree.xml, cls and cls.type_id, self.node_id))
-
-    def bytes(self):
-        "Serialized subtree, declaring the namespaces it needs"
-        return self._tree.xml.subtree_bytes(self.node_id)
+    def move_to(self, parent, index): self._tree.xml.move_to(self.node_id, parent._tree.xml, parent.node_id, index)
+    def delete(self): self._tree.xml.delete(self.node_id)
+    def bytes(self): return self._tree.xml.subtree_bytes(self.node_id)
     def __str__(self): return self.bytes().decode()
-    def __repr__(self):
-        return f'{type(self).__name__}(node_id={self.node_id})'
-
+    def __repr__(self): return f'{type(self).__name__}(node_id={self.node_id})'
 
 def _value_property():
     def get(self): return self.text
     def set(self, value): self._tree.xml.set_text(self.node_id, value)
     return property(get, set)
-
 
 def _property(name, value_type):
     def get(self):
@@ -115,7 +109,6 @@ def _property(name, value_type):
         lexical = value.value if isinstance(value, Enum) else ('true' if value else 'false') if value_type is bool else str(value)
         _core.set_typed_attribute(self._tree.xml, self._id, self.type_id, name, lexical)
     return property(get, set)
-
 
 def _attribute_type(kind):
     if kind in ('BooleanValue', 'OnOffValue'): return bool
@@ -137,10 +130,8 @@ for _id, _prefix, _name, _is_text, _properties in _core.facade_types():
 w = namespaces['w']
 
 class Tree:
-    "A Python view of one native XML tree, standalone or owned by a package."
-    def __init__(self, data):
-        "Parse XML bytes, or a detached expression serialized with `.bytes()`"
-        self.xml = _core.Xml(data.bytes() if isinstance(data, _Expression) else data)
+    "Live Python view of one native XML tree, standalone or owned by a package part."
+    def __init__(self, data): self.xml = _core.Xml(data.bytes() if isinstance(data, _Expression) else data)
 
     @classmethod
     def _from_native(cls, xml):
@@ -158,10 +149,19 @@ class Tree:
         return (self._element(i) for i in ids)
 
     def count(self, cls=Element):
-        "Count matching elements, including the root, without constructing result lists or Python views."
+        "Count matching elements (including the root) without constructing Python views."
         return _core.count_elements(self.xml, cls.type_id)
 
-    def validate(self, target='Microsoft365', dependencies=None, part_uri='', *, relationships=None, complete_dependencies=False):
+    def validate(
+        self,
+        target:str='Microsoft365',        # Office version target for schema rules
+        dependencies:dict=None,           # Auxiliary named trees (e.g. styles or numbering)
+        part_uri:str='',                  # Part URI recorded on reported issues
+        *,
+        relationships=None,               # Optional relationship list for cross-part checks
+        complete_dependencies:bool=False, # Treat `dependencies` as exhaustive?
+    ):
+        "Validate this standalone XML tree against Open XML schema rules."
         native = {name: tree.xml for name, tree in (dependencies or {}).items()}
         report = json.loads(_core.analyze(self.xml, target, native, relationships, complete_dependencies))
         for issue in report['issues']: issue.update(part_uri=part_uri, target=target)
@@ -169,15 +169,14 @@ class Tree:
 
     def bytes(self): return self.xml.bytes()
 
-
 class Report(dict):
-    "Validation report keyed like the native JSON; its repr leads with the issue count and tallies gaps by family"
+    "Validation report keyed like the native JSON (`'issues'`, `'coverage'`); its repr leads with the issue count and tallies gaps by family."
     def __repr__(self):
         def tally(items, key): return ', '.join(f'{k} {n}' for k, n in Counter(map(key, items)).most_common())
         issues, coverage = self['issues'], self['coverage']
         gaps = coverage['gaps']
         parts = [f"{len(issues)} issues" + (f" ({tally(issues, lambda i: i['category'])})" if issues else '')]
         parts.append(f"{len(gaps)} gaps" + (f" ({tally(gaps, lambda g: g.split(':')[0])})" if gaps else ''))
-        parts.append(f"{coverage['schema_nodes_checked']} schema nodes, {coverage['semantic_checks']} semantic checks and {coverage['xsd_roots_checked']} XSD roots checked")
+        parts.append(f"{coverage['schema_nodes_checked']} schema nodes and {coverage['semantic_checks']} semantic checks")
         if coverage['skipped_regions']: parts.append(f"{len(coverage['skipped_regions'])} skipped regions")
         return 'Report: ' + '; '.join(parts)

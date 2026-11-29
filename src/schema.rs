@@ -301,12 +301,22 @@ pub fn insertion_position(doc: &mut Document, parent: usize, uri: &str, local: &
 #[pyo3(signature=(xml, parent, deep=false, strict=true))]
 pub fn reorder_children(xml: &Xml, parent: usize, deep: bool, strict: bool) -> Result<()> { xml.edit(|doc| reorder(doc, parent, deep, strict)) }
 
+fn has_char_class_subtraction(pattern: &str) -> bool {
+    let (mut depth, mut esc, mut prev) = (0usize, false, '\0');
+    for c in pattern.chars() {
+        if esc { esc = false; prev = '\0'; continue; }
+        match c { '\\' => esc = true, '[' if depth > 0 && prev == '-' => return true, '[' => depth += 1, ']' if depth > 0 => depth -= 1, _ => {} }
+        prev = c;
+    }
+    false
+}
+
 fn pattern(pattern: &str, value: &str, gaps: &mut BTreeSet<String>) -> bool {
     static PATTERNS: OnceLock<std::sync::Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
     let mut patterns = PATTERNS.get_or_init(Default::default).lock().unwrap();
     // SDK StringValidator anchors .NET regexes. Unsupported syntax is not a successful check.
     let regex = patterns.entry(pattern.into()).or_insert_with(|| {
-        if pattern.contains("-[") { return None; } // .NET character-class subtraction differs in Rust.
+        if has_char_class_subtraction(pattern) { return None; } // .NET character-class subtraction differs in Rust.
         Regex::new(&format!(r"\A(?:{pattern})\z")).ok()
     });
     match regex { Some(regex) => regex.is_match(value), None => { gaps.insert(format!("pattern:{pattern}")); true } }
@@ -576,6 +586,14 @@ impl Particle {
         Self { occurs: std::array::from_fn(|i| particle_occurs(p, VERSIONS[i])), require_filter: p["RequireFilter"].as_bool().unwrap_or(false), term }
     }
 
+    fn has_any(&self) -> bool {
+        match &self.term {
+            Term::Any(_) => true,
+            Term::Sequence(items) | Term::Choice(items) | Term::All(items) => items.iter().any(Self::has_any),
+            _ => false,
+        }
+    }
+
     // Same bounded matcher, over immutable compiled descriptors and contiguous position sets.
     fn matches(&self, children: &[(&str, &str)], start: usize, parent_uri: &str, target: usize, gaps: &mut BTreeSet<String>, budget: &mut usize) -> Vec<usize> {
         if *budget == 0 { gaps.insert("particle:budget".into()); return Vec::new(); }
@@ -839,7 +857,8 @@ pub fn analyze_document(
         mc_validate(doc, index, &mut issues);
         let children = effective(doc, index, target, &mut skipped, &mut issues);
         let child_types: Vec<_> = children.iter().map(|c| resolve(doc.node(*c).unwrap(), id.as_deref())).collect();
-        active.extend(children.iter().copied().zip(child_types.iter().cloned()));
+        let any_parent = id.and_then(|id| schema_index().particles.get(id)).is_some_and(Particle::has_any);
+        active.extend(children.iter().zip(&child_types).map(|(&c, &t)| (c, t.or_else(|| any_parent.then(|| resolve(doc.node(c).unwrap(), None)).flatten()))));
         let Some(id) = id else { gaps.insert(format!("untyped:{{{}}}{}", e.name.uri, e.name.local)); continue; };
         let t = &schema()["types"][&id];
         checked += 1;
@@ -898,8 +917,7 @@ pub fn analyze_document(
             }
         }
     }
-    let xsd_checked = crate::xsd::validate(doc, target, &mut issues, &mut gaps)?;
-    Ok(json!({"issues":issues,"target":target,"source":schema()["source"],"coverage":{"schema_nodes_checked":checked,"xsd_roots_checked":xsd_checked,
+    Ok(json!({"issues":issues,"target":target,"source":schema()["source"],"coverage":{"schema_nodes_checked":checked,
         "semantic_checks":semantic_checked,"gaps":gaps,"skipped_regions":skipped,"complete":false}}))
 }
 

@@ -1,11 +1,15 @@
-"Core document properties, backed by the native package."
+"Core WordprocessingML document metadata (`Document.properties`), backed by the native package."
+# - order: 15
+# - title: Document properties
 from collections.abc import MutableMapping
 from datetime import datetime
 from . import _core
 from ._dates import lexical
 
+__all__ = ['Properties']
+
 class Properties(MutableMapping):
-    "Core properties such as `title`, `creator`, `lastModifiedBy` and `created`; the part is created on first write"
+    "Mutable mapping of core properties (`title`, `creator`, `lastModifiedBy`, `created`); creates the part on first write and requires timezone-aware datetimes."
     def __init__(self, doc): self._native = _core.NativeProperties(doc.package._native)
     def __getitem__(self, name): return self._native.get(name)
     def __setitem__(self, name, value): self._native.set(name, lexical(value) if isinstance(value, datetime) else value)

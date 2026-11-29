@@ -1,9 +1,13 @@
-"""Tracked body-text/direct-format comparison, implemented by the native revision core."""
+"Compare two Word documents and produce a redlined document with tracked changes."
+# - order: 13
+# - title: Document comparison
 from . import _core
 from ._dates import lexical
 from .document import Document, Package
 
+__all__ = ['compare']
+
 def compare(original, revised, *, author, date=None):
-    """Return tracked differences; changed opaque content and dependencies remain unsupported."""
+    "Return a new redlined `Document` marking body-text and direct-formatting diffs as tracked changes; changed opaque content raises `ValueError`."
     native = _core.compare(original.package._native, revised.package._native, author, lexical(date))
     return Document(Package._from_native(native))

@@ -22,8 +22,8 @@ Run `maturin develop` after Rust or embedded-descriptor changes to refresh the i
 * `src/revisions.rs`, `src/comments.rs` and `src/links.rs` implement tracked edits, comments, bookmarks and hyperlinks. Timestamp validation and namespace handling are shared rather than reimplemented per feature.
 * `src/definitions.rs` and `src/tables.rs` implement styles, numbering and rectangular-table edits.
 * `src/properties.rs` implements core properties and schema-aware flat settings. `src/footnotes.rs` owns footnote creation, including default styles.
-* `src/importing.rs` transfers selected subtrees with per-import dependency and ID maps. `src/compare.rs` uses similar's Myers matcher over Unicode word tokens for paragraph text, maps token ranges to native character positions, and uses the same revision writer as explicit edits.
-* `src/error.rs` supplies native errors; conversion to Python exceptions happens at the binding boundary.
+* `src/importing.rs` transfers selected subtrees with per-import dependency and ID maps. `src/compare.rs` uses an internal Myers matcher over Unicode word tokens for paragraph text, maps token ranges to native character positions, and uses the same revision writer as explicit edits.
+* `src/error.rs` supplies native errors; `py/` contains the thin PyO3 `cdylib` bindings and converts native errors to Python exceptions at the boundary.
 
 The schema layer builds one immutable index for contextual child lookup, semantic-rule dispatch and namespace availability. Content models compile once, including versioned occurrences. Their bounded matcher uses contiguous position sets. Validation borrows live dependency trees and uses compatibility-aware traversal for reference and uniqueness checks. Reference-value sets and duplicate tracking belong to each validation call.
 
@@ -218,7 +218,7 @@ The canonical version lives in `Cargo.toml`. `pyproject.toml` gets the Python pa
 
 ## Build profiles
 
-uv builds and `maturin develop --release` use the incremental `release` profile for fast local iteration. CI builds distributed wheels with `dist`, which enables full LTO and one codegen unit, disables incremental compilation, and strips the result.
+Local `cargo develop` and `cargo test` runs use the `dev` profile (`[tool.fastws] dev-profile = "dev"` in `pyproject.toml`) for fast iteration. CI builds distributed wheels with `dist`, which uses thin LTO, disables incremental compilation, and strips the result.
 
 ## Release
 

@@ -203,6 +203,24 @@ def import_snapshot(source, files):
             for validator in value.get('Validators', []):
                 qname = validator.get('Type')
                 if qname and qname not in primitives and qname not in enums: inv.unknown(location, 'unknown_validator_simple_type', qname)
+    # MS-DOCX 2026 comment-entity extension (post-dates pinned SDK commit).
+    namespaces.setdefault('w16cei', 'http://schemas.microsoft.com/office/word/2026/wordml/cei')
+    w16cei_src = {'path': 'MS-DOCX/w16cei.xsd', 'pointer': '/Types/0'}
+    types.setdefault('w16cur:CT_ExtensionList/w16cei:extLst', {
+        'class_name': 'ExtensionList', 'namespace': 'DocumentFormat.OpenXml.Office2026.Word.CommentsExt',
+        'qname': 'w16cei:extLst', 'base': None, 'unresolved_base': None, 'is_abstract': False, 'is_leaf': False, 'is_text': False,
+        'version': 'Microsoft365', 'attributes': [], 'children': ['w16cur:CT_Extension/w16cur:ext'],
+        'particle': {'Items': [{'InitialVersion': 'Microsoft365', 'Name': 'w16cur:CT_Extension/w16cur:ext', 'Occurs': [{}]}], 'Kind': 'Sequence'},
+        'source': w16cei_src, 'validators': [],
+    })
+    types.setdefault('w16cei:CT_CommentEntityInfo/w16cei:commentEntityInfo', {
+        'class_name': 'CommentEntityInfo', 'namespace': 'DocumentFormat.OpenXml.Office2026.Word.CommentsExt',
+        'qname': 'w16cei:commentEntityInfo', 'base': None, 'unresolved_base': None, 'is_abstract': False, 'is_leaf': False, 'is_text': False,
+        'version': 'Microsoft365', 'attributes': [{'PropertyName': 'EntityType', 'QName': 'w16cei:entityType', 'Type': 'UInt32Value', 'Version': 'Microsoft365'}],
+        'children': ['w16cur:CT_ExtensionList/w16cei:extLst'],
+        'particle': {'Items': [{'InitialVersion': 'Microsoft365', 'Name': 'w16cur:CT_ExtensionList/w16cei:extLst', 'Occurs': [{'Max': 1}]}], 'Kind': 'Sequence'},
+        'source': w16cei_src, 'validators': [],
+    })
     return {'source': source, 'namespaces': namespaces, 'types': types, 'enums': enums,
             'parts': parts, 'semantics': semantics, 'simple_types': primitives}
 

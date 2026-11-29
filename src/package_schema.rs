@@ -248,7 +248,7 @@ pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
             "target":target,"expected":"readable payload with matching CRC and size","actual":error,"rule_provenance":{"source":"ZIP"}}));
         incomplete.push(json!({"part_uri":uri,"error":error}));
     }
-    let (mut checked, mut semantic_checks, mut xsd_checked, mut skipped) = (0_u64, 0_u64, 0_u64, Vec::new());
+    let (mut checked, mut semantic_checks, mut skipped) = (0_u64, 0_u64, Vec::new());
     for entry in &entries {
         let Some(xml) = trees.get(entry.uri.as_str()) else { continue; };
         let dependencies =
@@ -262,7 +262,6 @@ pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
         }
         checked += report["coverage"]["schema_nodes_checked"].as_u64().unwrap();
         semantic_checks += report["coverage"]["semantic_checks"].as_u64().unwrap();
-        xsd_checked += report["coverage"]["xsd_roots_checked"].as_u64().unwrap();
         for mut region in report["coverage"]["skipped_regions"].as_array_mut().unwrap().drain(..) {
             region["part_uri"] = entry.uri.clone().into();
             skipped.push(region);
@@ -270,7 +269,7 @@ pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
         gaps.extend(arr(&report["coverage"]["gaps"]).iter().map(|g| s(g).to_string()));
     }
     Ok(json!({"issues":issues,"target":target,"source":schema()["source"],"scope":{"part_uris":scope},
-        "coverage":{"schema_nodes_checked":checked,"semantic_checks":semantic_checks,"xsd_roots_checked":xsd_checked,"skipped_regions":skipped,"complete":false,
+        "coverage":{"schema_nodes_checked":checked,"semantic_checks":semantic_checks,"skipped_regions":skipped,"complete":false,
             "gaps":gaps,"incomplete_dependencies":incomplete}}))
 }
 

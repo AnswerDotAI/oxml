@@ -1,9 +1,9 @@
 //! Conservative body comparison using the same native revision operations as explicit edits.
 use crate::{error::{Error, Result}, package::Package, revisions::{self, Metadata}, text::{self, View, W, W14, XML}, xml::{Attribute, Document, NodeKind}};
 use pyo3::prelude::*;
-use similar::{capture_diff_slices, Algorithm, DiffOp, DiffTag, TextDiff};
 use std::{collections::{BTreeMap, HashMap}, ops::Range};
 use text::Row;
+use unicode_segmentation::UnicodeSegmentation;
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 fn unsupported(message: &str) -> Error { Error::Unsupported(message.into()) }
@@ -98,15 +98,79 @@ fn dependencies(package: &Package) -> Result<Dependencies> {
     }
     Ok(result)
 }
-struct Opcode { equal: bool, old: Range<usize>, new: Range<usize> }
+pub struct Opcode { pub equal: bool, pub old: Range<usize>, pub new: Range<usize> }
+fn middle_snake<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize, usize, usize) {
+    let (n, m) = (old.len() as isize, new.len() as isize);
+    let (delta, max_d) = (n - m, ((n + m + 1) / 2) as usize);
+    let (odd, off) = ((delta & 1) != 0, max_d as isize + 1);
+    let (mut vf, mut vb) = (vec![0isize; 2 * max_d + 3], vec![0isize; 2 * max_d + 3]);
+    let at = |k: isize| (k + off) as usize;
+    for d in 0..=max_d as isize {
+        for k in (-d..=d).step_by(2) {
+            let mut x = if k == -d || (k != d && vf[at(k - 1)] < vf[at(k + 1)]) { vf[at(k + 1)] } else { vf[at(k - 1)] + 1 };
+            let mut y = x - k;
+            let (x0, y0) = (x, y);
+            while x < n && y >= 0 && y < m && old[x as usize] == new[y as usize] { x += 1; y += 1; }
+            vf[at(k)] = x;
+            if odd && k >= delta - (d - 1) && k <= delta + (d - 1) && y0 >= 0 && x <= n && y <= m && x + vb[at(delta - k)] >= n {
+                return (x0 as usize, y0 as usize, x as usize, y as usize);
+            }
+        }
+        for rk in (-d..=d).step_by(2) {
+            let mut rx = if rk == -d || (rk != d && vb[at(rk - 1)] < vb[at(rk + 1)]) { vb[at(rk + 1)] } else { vb[at(rk - 1)] + 1 };
+            let mut ry = rx - rk;
+            let (rx0, ry0) = (rx, ry);
+            while rx < n && ry >= 0 && ry < m && old[(n - 1 - rx) as usize] == new[(m - 1 - ry) as usize] { rx += 1; ry += 1; }
+            vb[at(rk)] = rx;
+            let k = delta - rk;
+            if !odd && k >= -d && k <= d && ry0 >= 0 && rx <= n && ry <= m && vf[at(k)] + rx >= n {
+                return ((n - rx) as usize, (m - ry) as usize, (n - rx0) as usize, (m - ry0) as usize);
+            }
+        }
+    }
+    unreachable!()
+}
+fn diff_rec<T: PartialEq>(old: &[T], new: &[T], oa: usize, na: usize, out: &mut Vec<Opcode>) {
+    let pre = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if pre > 0 { out.push(Opcode { equal: true, old: oa..oa + pre, new: na..na + pre }); }
+    let (old, new, oa, na) = (&old[pre..], &new[pre..], oa + pre, na + pre);
+    let suf = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old_mid, new_mid) = (&old[..old.len() - suf], &new[..new.len() - suf]);
+    if old_mid.is_empty() || new_mid.is_empty() {
+        if !old_mid.is_empty() || !new_mid.is_empty() {
+            out.push(Opcode { equal: false, old: oa..oa + old_mid.len(), new: na..na + new_mid.len() });
+        }
+    } else {
+        let (x0, y0, x1, y1) = middle_snake(old_mid, new_mid);
+        diff_rec(&old_mid[..x0], &new_mid[..y0], oa, na, out);
+        if x1 > x0 { out.push(Opcode { equal: true, old: oa + x0..oa + x1, new: na + y0..na + y1 }); }
+        diff_rec(&old_mid[x1..], &new_mid[y1..], oa + x1, na + y1, out);
+    }
+    if suf > 0 {
+        let (os, ns) = (oa + old_mid.len(), na + new_mid.len());
+        out.push(Opcode { equal: true, old: os..os + suf, new: ns..ns + suf });
+    }
+}
+pub fn myers_diff<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Opcode> {
+    let mut raw = Vec::new();
+    diff_rec(old, new, 0, 0, &mut raw);
+    let mut merged: Vec<Opcode> = Vec::new();
+    for op in raw {
+        match merged.last_mut() {
+            Some(prev) if prev.equal == op.equal => { prev.old.end = op.old.end; prev.new.end = op.new.end; }
+            _ => merged.push(op),
+        }
+    }
+    merged
+}
 /// Map Unicode word-diff ranges to the character positions used by native text operations.
 fn opcodes(before: &str, after: &str) -> Vec<Opcode> {
-    let diff = TextDiff::configure().algorithm(Algorithm::Myers).diff_unicode_words(before, after);
+    let (old_words, new_words): (Vec<&str>, Vec<&str>) = (before.split_word_bounds().collect(), after.split_word_bounds().collect());
     let (mut a, mut c) = (0, 0);
-    diff.ops().iter().map(|op| {
-        let b = a + op.old_range().map(|i| diff.old_slice(i).unwrap().chars().count()).sum::<usize>();
-        let d = c + op.new_range().map(|i| diff.new_slice(i).unwrap().chars().count()).sum::<usize>();
-        let result = Opcode { equal: op.tag() == DiffTag::Equal, old: a..b, new: c..d };
+    myers_diff(&old_words, &new_words).into_iter().map(|op| {
+        let b = a + old_words[op.old].iter().map(|w| w.chars().count()).sum::<usize>();
+        let d = c + new_words[op.new].iter().map(|w| w.chars().count()).sum::<usize>();
+        let result = Opcode { equal: op.equal, old: a..b, new: c..d };
         (a, c) = (b, d);
         result
     }).collect()
@@ -405,14 +469,11 @@ fn plan(doc: &Document, rows: &[Row], old_parent: usize, cx: &Cx, new_parent: us
     let old_keys = old.iter().map(|&id| block(doc, id, &cx.links[0])).collect::<Result<Vec<_>>>()?;
     let new_keys = new.iter().map(|&id| block(revised, id, &cx.links[1])).collect::<Result<Vec<_>>>()?;
     let mut segments: Vec<(bool, Vec<usize>, Vec<usize>)> = Vec::new();
-    for op in capture_diff_slices(Algorithm::Myers, &old_keys, &new_keys) {
-        match op {
-            DiffOp::Equal { old_index, new_index, len } => segments.extend((0..len).map(|i| (true, vec![old[old_index + i]], vec![new[new_index + i]]))),
-            DiffOp::Delete { old_index, old_len, .. } => segments.push((false, old[old_index..old_index + old_len].to_vec(), Vec::new())),
-            DiffOp::Insert { new_index, new_len, .. } => segments.push((false, Vec::new(), new[new_index..new_index + new_len].to_vec())),
-            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
-                segments.push((false, old[old_index..old_index + old_len].to_vec(), new[new_index..new_index + new_len].to_vec()))
-            }
+    for op in myers_diff(&old_keys, &new_keys) {
+        if op.equal {
+            segments.extend(op.old.zip(op.new).map(|(oi, ni)| (true, vec![old[oi]], vec![new[ni]])));
+        } else {
+            segments.push((false, old[op.old].to_vec(), new[op.new].to_vec()));
         }
     }
     // A change absorbs the equal paragraph before it when that paragraph's trailing separator changed: the mark before

@@ -129,7 +129,7 @@ def test_absent_required_attribute_before_its_availability():
 def test_imported_noninteger_number_validator_and_typed_setter(value):
     tree = Tree(f'<c:majorUnit xmlns:c="{metadata["namespaces"]["c"]}" val="{value}"/>'.encode())
     report = tree.validate()
-    assert not report['issues'] and all(g.startswith('xsd:') for g in report['coverage']['gaps'])
+    assert not report['issues'] and not report['coverage']['gaps']
     tree.root.val = value
     assert tree.root.val == value
     qualified = Tree(tree.bytes().replace(b' val=', b' c:val='))
