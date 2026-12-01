@@ -20,9 +20,9 @@ classifiers = [
 test = ["fastws-cli>=0.0.42", "pytest"]
 dev = ["fastship>=0.0.11", "maturin>=1.0,<2.0", "oxml[test]"]
 
-[project.entry-points.nbdev]
-oxml = "oxml._modidx:d"
 
+[project.entry-points.fastship]
+oxml = "oxml._modidx:d"
 [project.urls]
 Homepage = "https://github.com/AnswerDotAI/oxml"
 Repository = "https://github.com/AnswerDotAI/oxml"
@@ -41,9 +41,7 @@ dev-profile = "dev"
 
 [tool.fastship]
 branch = "main"
-
-[tool.docs]
-exclude = ["api/oxml.md"]
+llms-exclude = ["api/oxml.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
