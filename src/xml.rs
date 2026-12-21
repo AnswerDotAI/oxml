@@ -83,8 +83,7 @@ impl Name {
 pub struct Attribute { pub name: Name, pub value: String }
 #[derive(Clone, Debug)]
 pub struct Element {
-    pub name: Name,
-    pub attributes: Vec<Attribute>,
+    pub name: Name, pub attributes: Vec<Attribute>,
     /// Full context, not just prefixes found in names: opaque values may use any binding.
     pub namespaces: Vec<(String, String)>,
 }

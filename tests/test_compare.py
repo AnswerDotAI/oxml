@@ -13,7 +13,11 @@ from corpus_helpers import parts
 W = f"{{{namespace_uris['w']}}}"
 DATE = datetime(2026, 1, 2, tzinfo=timezone.utc)
 
-def views(result): return (Story(result.main.xml.root, view='original').text, result.story.text)
+def checked_compare(before, after, **kwargs):
+    result = compare(before, after, author='Reviewer', **kwargs)
+    assert Story(result.main.xml.root, view='original').text == before.story.text
+    assert result.story.text == after.story.text
+    return result
 
 def paragraph(*runs, align='left'):
     return e.p(e.pPr(e.jc(val=align)),
@@ -26,18 +30,23 @@ def document(*children):
     return doc
 
 def endpoint(doc):
-    result = []
-    for p in ET.fromstring(doc.main.read_bytes()).findall(W+'body/'+W+'p'):
-        chars = []
-        for run in p.findall(W+'r'):
-            properties = run.find(W+'rPr')
-            formatting = () if properties is None else tuple((c.tag, tuple(sorted(c.attrib.items()))) for c in properties)
-            for node in run:
-                text = (node.text or '') if node.tag == W+'t' else '\t' if node.tag == W+'tab' else '\v' if node.tag == W+'br' else ''
-                chars.extend((char, formatting) for char in text)
+    controls = {W+'tab':'\t', W+'br':'\v'}
+    def run_chars(run):
+        fmt = tuple((c.tag, tuple(sorted(c.attrib.items()))) for c in run.findall(W+'rPr/*'))
+        for node in run:
+            text = (node.text or '') if node.tag==W+'t' else controls.get(node.tag, '')
+            for char in text: yield char, fmt
+    def para(p):
+        chars = tuple(x for run in p.findall(W+'r') for x in run_chars(run))
         jc = p.find(W+'pPr/'+W+'jc')
-        result.append((tuple(chars), None if jc is None else jc.get(W+'val')))
-    return result
+        return chars, None if jc is None else jc.get(W+'val')
+    return [para(p) for p in ET.fromstring(doc.main.read_bytes()).findall(W+'body/'+W+'p')]
+
+def check_endpoint(result, before, after, accept):
+    if accept: result.revisions.accept_all()
+    else: result.revisions.reject_all()
+    assert endpoint(result) == endpoint(after if accept else before)
+    assert not list(result.revisions)
 
 @pytest.mark.parametrize('accept', [False, True])
 def test_text_and_formatting_endpoints_preserve_equal_and_opaque_regions(accept):
@@ -47,8 +56,7 @@ def test_text_and_formatting_endpoints_preserve_equal_and_opaque_regions(accept)
     after = document(paragraph(('Préavis: ', 'i'), ('thir', 'b'), ('ty', 'i'), (' days!', ''), align='right'), table,
                      paragraph(('B unchanged Y', '')))
     original, revised = parts(before), parts(after)
-    result = compare(before, after, author='Reviewer', date=DATE)
-    assert views(result) == (before.story.text, after.story.text)
+    result = checked_compare(before, after, date=DATE)
     first = ET.fromstring(result.main.read_bytes()).find(W+'body/'+W+'p')
     assert [''.join(r.itertext()) for r in first.findall(W+'del')] == ['fourteen', '.']
     assert [''.join(r.itertext()) for r in first.findall(W+'ins')] == ['thirty', '!']
@@ -59,9 +67,7 @@ def test_text_and_formatting_endpoints_preserve_equal_and_opaque_regions(accept)
     assert {n: p for n, p in parts(result).items() if n != 'word/document.xml'} == {
         n: p for n, p in original.items() if n != 'word/document.xml'}
     result = Document.from_bytes(result.bytes())
-    result.revisions.accept_all() if accept else result.revisions.reject_all()
-    assert endpoint(result) == endpoint(after if accept else before)
-    assert not list(result.revisions)
+    check_endpoint(result, before, after, accept)
     root = ET.fromstring(result.main.read_bytes())
     assert ET.tostring(root.find(W+'body/'+W+'tbl')) == ET.tostring(ET.fromstring(original['word/document.xml']).find(W+'body/'+W+'tbl'))
     assert any(t.text == ' unchanged ' for t in root.iter(W+'t'))
@@ -71,11 +77,9 @@ def test_text_and_formatting_endpoints_preserve_equal_and_opaque_regions(accept)
 @pytest.mark.parametrize('accept', [False, True])
 def test_paragraph_split_join_insert_and_delete_endpoints(lines, accept):
     before, after = [document(*(paragraph((text, 'b')) for text in values)) for values in lines]
-    result = compare(before, after, author='Reviewer')
-    assert views(result) == (before.story.text, after.story.text)
+    result = checked_compare(before, after)
     if ''.join(lines[0]) == ''.join(lines[1]): assert all(r.is_boundary for r in result.revisions)
-    result.revisions.accept_all() if accept else result.revisions.reject_all()
-    assert endpoint(result) == endpoint(after if accept else before)
+    check_endpoint(result, before, after, accept)
 
 @pytest.mark.parametrize('accept', [False, True])
 def test_block_alignment_around_tables_and_container_ends(accept):
@@ -84,13 +88,10 @@ def test_block_alignment_around_tables_and_container_ends(accept):
         paragraph(('beta', '')), paragraph(('gamma', 'i')), paragraph(('delta', '')))
     after = document(paragraph(('Heading', 'b'), align='center'), paragraph(('alpha', '')), paragraph(('inserted', 'i')), table,
         paragraph(('beta changed', '')), paragraph(('delta', '')), paragraph(('epsilon', ''), align='right'))
-    result = compare(before, after, author='Reviewer')
-    assert views(result) == (before.story.text, after.story.text)
+    result = checked_compare(before, after)
     texts = [r.text for r in result.revisions if r.kind in ('ins', 'del') and not r.is_boundary]
     assert {'inserted', 'epsilon'} <= set(texts) and not {'Heading', 'alpha', 'delta'} & set(texts)
-    result.revisions.accept_all() if accept else result.revisions.reject_all()
-    assert endpoint(result) == endpoint(after if accept else before)
-    assert not list(result.revisions)
+    check_endpoint(result, before, after, accept)
 
 @pytest.mark.parametrize('accept', [False, True])
 def test_table_cells_compare_locally_beside_changed_paragraphs(accept):
@@ -100,8 +101,7 @@ def test_table_cells_compare_locally_beside_changed_paragraphs(accept):
                 for i, cell in enumerate(cells))))
     before = document(paragraph(('Fees', '')), table('Remote desk', '4 hours'), paragraph(('after', '')))
     after = document(paragraph(('Fees and levels', '')), table('Remote desk', '2 hours', bold=True), paragraph(('after', '')))
-    result = compare(before, after, author='Reviewer')
-    assert views(result) == (before.story.text, after.story.text)
+    result = checked_compare(before, after)
     assert [r.text for r in result.revisions if r.kind in ('ins', 'del') and not r.is_boundary] == [' and levels', '4', '2']
     result.revisions.accept_all() if accept else result.revisions.reject_all()
     assert result.story.text == (after if accept else before).story.text
@@ -111,19 +111,18 @@ def test_table_cells_compare_locally_beside_changed_paragraphs(accept):
 
 @pytest.mark.parametrize('accept', [False, True])
 def test_hyperlink_targets_and_field_instructions_replace_whole_spans(accept):
-    docs = []
-    for target, switches, text in [('v1', r'\w \h', 'guide'), ('v2', r'\r \h', 'guides')]:
+    def linked(target, switches, text):
         doc = document(paragraph(('see the ', ''), ('policy', ''), (' now', '')), paragraph(('read the ', ''), (text, '')))
         doc.hyperlinks.add(doc.story.find('policy'), f'https://example.com/{target}')
         doc.hyperlinks.add(doc.story.find(text), 'https://example.com/guide')
         next(doc.main.xml.elements(w.Body))(e.p(doc.bookmarks.ref('Cap', '1.1', switches)))
         next(doc.main.xml.elements(w.Body))(paragraph(('keep ', ''), ('link', '')))
         doc.hyperlinks.add(doc.story.find('link'), 'https://example.com/keep')
-        docs.append(doc)
-    before, after = docs
-    result = compare(before, after, author='Reviewer')
+        return doc
+    before = linked('v1', r'\w \h', 'guide')
+    after = linked('v2', r'\r \h', 'guides')
+    result = checked_compare(before, after)
     assert result.main.xml.count(w.Hyperlink) == 1  # An unchanged linked paragraph is retained as it was.
-    assert views(result) == (before.story.text, after.story.text)
     assert [r.text for r in result.revisions if not r.is_boundary] == ['policy', 'policy', 'guide', 'guides', '1.1', '1.1']
     assert [f.value for f in result.main.xml.elements(w.FieldCode)] == [' HYPERLINK "https://example.com/v2" ', ' HYPERLINK "https://example.com/guide" ', r' REF Cap \r \h ']
     assert [f.value for f in result.main.xml.elements(w.DeletedFieldCode)] == [' HYPERLINK "https://example.com/v1" ', r' REF Cap \w \h ']
@@ -139,8 +138,7 @@ def test_moved_bookmarked_paragraph_keeps_one_bookmark(accept):
     before = document(paragraph(('cap', '')), paragraph(('first', '')), paragraph(('last', '')))
     after = document(paragraph(('first', '')), paragraph(('last', '')), paragraph(('cap', '')))
     for doc in (before, after): doc.bookmarks.add(doc.story.find('cap'), 'Cap')
-    result = compare(before, after, author='Reviewer')
-    assert views(result) == (before.story.text, after.story.text)
+    result = checked_compare(before, after)
     result = Document.from_bytes(result.bytes())
     for view, expected in [('current', after), ('original', before)]:
         bookmarks = Bookmarks(Story(result.main.xml.root, view=view))

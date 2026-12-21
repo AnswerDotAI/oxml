@@ -304,7 +304,11 @@ pub fn reorder_children(xml: &Xml, parent: usize, deep: bool, strict: bool) -> R
 fn has_char_class_subtraction(pattern: &str) -> bool {
     let (mut depth, mut esc, mut prev) = (0usize, false, '\0');
     for c in pattern.chars() {
-        if esc { esc = false; prev = '\0'; continue; }
+        if esc {
+            esc = false;
+            prev = '\0';
+            continue;
+        }
         match c { '\\' => esc = true, '[' if depth > 0 && prev == '-' => return true, '[' => depth += 1, ']' if depth > 0 => depth -= 1, _ => {} }
         prev = c;
     }
@@ -587,11 +591,7 @@ impl Particle {
     }
 
     fn has_any(&self) -> bool {
-        match &self.term {
-            Term::Any(_) => true,
-            Term::Sequence(items) | Term::Choice(items) | Term::All(items) => items.iter().any(Self::has_any),
-            _ => false,
-        }
+        match &self.term { Term::Any(_) => true, Term::Sequence(items) | Term::Choice(items) | Term::All(items) => items.iter().any(Self::has_any), _ => false }
     }
 
     // Same bounded matcher, over immutable compiled descriptors and contiguous position sets.

@@ -110,7 +110,10 @@ fn middle_snake<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize, usize, usi
             let mut x = if k == -d || (k != d && vf[at(k - 1)] < vf[at(k + 1)]) { vf[at(k + 1)] } else { vf[at(k - 1)] + 1 };
             let mut y = x - k;
             let (x0, y0) = (x, y);
-            while x < n && y >= 0 && y < m && old[x as usize] == new[y as usize] { x += 1; y += 1; }
+            while x < n && y >= 0 && y < m && old[x as usize] == new[y as usize] {
+                x += 1;
+                y += 1;
+            }
             vf[at(k)] = x;
             if odd && k >= delta - (d - 1) && k <= delta + (d - 1) && y0 >= 0 && x <= n && y <= m && x + vb[at(delta - k)] >= n {
                 return (x0 as usize, y0 as usize, x as usize, y as usize);
@@ -120,7 +123,10 @@ fn middle_snake<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize, usize, usi
             let mut rx = if rk == -d || (rk != d && vb[at(rk - 1)] < vb[at(rk + 1)]) { vb[at(rk + 1)] } else { vb[at(rk - 1)] + 1 };
             let mut ry = rx - rk;
             let (rx0, ry0) = (rx, ry);
-            while rx < n && ry >= 0 && ry < m && old[(n - 1 - rx) as usize] == new[(m - 1 - ry) as usize] { rx += 1; ry += 1; }
+            while rx < n && ry >= 0 && ry < m && old[(n - 1 - rx) as usize] == new[(m - 1 - ry) as usize] {
+                rx += 1;
+                ry += 1;
+            }
             vb[at(rk)] = rx;
             let k = delta - rk;
             if !odd && k >= -d && k <= d && ry0 >= 0 && rx <= n && ry <= m && vf[at(k)] + rx >= n {
@@ -137,9 +143,7 @@ fn diff_rec<T: PartialEq>(old: &[T], new: &[T], oa: usize, na: usize, out: &mut 
     let suf = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
     let (old_mid, new_mid) = (&old[..old.len() - suf], &new[..new.len() - suf]);
     if old_mid.is_empty() || new_mid.is_empty() {
-        if !old_mid.is_empty() || !new_mid.is_empty() {
-            out.push(Opcode { equal: false, old: oa..oa + old_mid.len(), new: na..na + new_mid.len() });
-        }
+        if !old_mid.is_empty() || !new_mid.is_empty() { out.push(Opcode { equal: false, old: oa..oa + old_mid.len(), new: na..na + new_mid.len() }); }
     } else {
         let (x0, y0, x1, y1) = middle_snake(old_mid, new_mid);
         diff_rec(&old_mid[..x0], &new_mid[..y0], oa, na, out);
@@ -157,7 +161,10 @@ pub fn myers_diff<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Opcode> {
     let mut merged: Vec<Opcode> = Vec::new();
     for op in raw {
         match merged.last_mut() {
-            Some(prev) if prev.equal == op.equal => { prev.old.end = op.old.end; prev.new.end = op.new.end; }
+            Some(prev) if prev.equal == op.equal => {
+                prev.old.end = op.old.end;
+                prev.new.end = op.new.end;
+            }
             _ => merged.push(op),
         }
     }
@@ -470,11 +477,8 @@ fn plan(doc: &Document, rows: &[Row], old_parent: usize, cx: &Cx, new_parent: us
     let new_keys = new.iter().map(|&id| block(revised, id, &cx.links[1])).collect::<Result<Vec<_>>>()?;
     let mut segments: Vec<(bool, Vec<usize>, Vec<usize>)> = Vec::new();
     for op in myers_diff(&old_keys, &new_keys) {
-        if op.equal {
-            segments.extend(op.old.zip(op.new).map(|(oi, ni)| (true, vec![old[oi]], vec![new[ni]])));
-        } else {
-            segments.push((false, old[op.old].to_vec(), new[op.new].to_vec()));
-        }
+        if op.equal { segments.extend(op.old.zip(op.new).map(|(oi, ni)| (true, vec![old[oi]], vec![new[ni]]))); }
+        else { segments.push((false, old[op.old].to_vec(), new[op.new].to_vec())); }
     }
     // A change absorbs the equal paragraph before it when that paragraph's trailing separator changed: the mark before
     // a table or the end of the container is never inserted or deleted, so the change is carried by that paragraph's text.

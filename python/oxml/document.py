@@ -8,6 +8,15 @@ import json
 from pathlib import Path
 from . import _core
 from .model import Report, Tree
+from .text import Story
+from .revisions import Revisions
+from .links import Bookmarks, Hyperlinks
+from .comments import Comments
+from .styles import Styles
+from .numbering import Numbering
+from .footnotes import Footnotes
+from .properties import Properties
+from .settings import Settings
 
 __all__ = ['Document', 'Package', 'Part']
 
@@ -24,44 +33,20 @@ class Document:
     def main(self): return self.package.part(self.package.main_part)
     @property
     def story(self):
-        from .text import Story
-        return Story(self.main.xml.root, part_uri=self.main.uri)
+        part = self.main
+        return Story(part.xml.root, part_uri=part.uri)
     @property
-    def comments(self):
-        from .comments import Comments
-        return Comments(self)
+    def revisions(self): return Revisions(self.story)
     @property
-    def revisions(self):
-        from .revisions import Revisions
-        return Revisions(self.story)
+    def bookmarks(self): return Bookmarks(self.story)
     @property
-    def styles(self):
-        from .styles import Styles
-        return Styles(self)
-    @property
-    def numbering(self):
-        from .numbering import Numbering
-        return Numbering(self)
-    @property
-    def bookmarks(self):
-        from .links import Bookmarks
-        return Bookmarks(self.story)
-    @property
-    def hyperlinks(self):
-        from .links import Hyperlinks
-        return Hyperlinks(self.package, self.story)
-    @property
-    def footnotes(self):
-        from .footnotes import Footnotes
-        return Footnotes(self)
-    @property
-    def properties(self):
-        from .properties import Properties
-        return Properties(self)
-    @property
-    def settings(self):
-        from .settings import Settings
-        return Settings(self)
+    def hyperlinks(self): return Hyperlinks(self.package, self.story)
+    comments = property(Comments)
+    styles = property(Styles)
+    numbering = property(Numbering)
+    footnotes = property(Footnotes)
+    properties = property(Properties)
+    settings = property(Settings)
     def bytes(self):
         "Serialize the package to `.docx` bytes (original bytes verbatim when unmodified)."
         return self.package.bytes()
@@ -80,7 +65,6 @@ class Document:
         return Part(_core.add_declared_part(self.package._native, name))
     def stories(self, view:str='current'):
         "Yield `Story` objects across body, headers, footers, notes, and comments (`view`: `'current'` or `'original'`)."
-        from .text import Story
         for native, node_id in _core.package_stories(self.package._native):
             part = Part(native)
             yield Story(part.xml._element(node_id), view=view, part_uri=part.uri)

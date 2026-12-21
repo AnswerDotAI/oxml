@@ -15,14 +15,13 @@ from .model import Element, Tree, namespace_uris
 __all__ = ['XML', 'E', 'e', 'field']
 
 def _bytes(value):
-    if isinstance(value, Element): return value._tree.xml.subtree_bytes(value.node_id)
-    if isinstance(value, _XML): return value.bytes()
+    if isinstance(value, (Element, _XML)): return value.bytes()
     raise TypeError('Expected an XML expression or Element')
 
 class _Snapshot(_XML):
     def __init__(self, element):
         self.children = ()
-        self._data = element._tree.xml.subtree_bytes(element.node_id).decode('utf-8')
+        self._data = str(element)
     def _render(self, inherited, output): output.append(self._data)
 
 class XML(_XML):

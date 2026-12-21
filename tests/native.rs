@@ -56,18 +56,12 @@ fn myers_diff_reconstructs_and_is_optimal_on_short_sequences() {
     fn lcs(a: &[u8], b: &[u8]) -> usize {
         let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
         for i in (0..a.len()).rev() {
-            for j in (0..b.len()).rev() {
-                dp[i][j] = if a[i] == b[j] { 1 + dp[i + 1][j + 1] } else { dp[i + 1][j].max(dp[i][j + 1]) };
-            }
+            for j in (0..b.len()).rev() { dp[i][j] = if a[i] == b[j] { 1 + dp[i + 1][j + 1] } else { dp[i + 1][j].max(dp[i][j + 1]) }; }
         }
         dp[0][0]
     }
     let mut seqs: Vec<Vec<u8>> = vec![vec![]];
-    for len in 1..=4 {
-        for mask in 0..3usize.pow(len) {
-            seqs.push((0..len).map(|i| ((mask / 3usize.pow(i)) % 3) as u8).collect());
-        }
-    }
+    for len in 1..=4 { for mask in 0..3usize.pow(len) { seqs.push((0..len).map(|i| ((mask / 3usize.pow(i)) % 3) as u8).collect()); } }
     seqs.extend([vec![0, 1, 2, 0, 1, 2], vec![2, 2, 1, 0, 2, 1, 0]]);
     for a in &seqs {
         for b in &seqs {

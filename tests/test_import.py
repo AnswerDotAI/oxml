@@ -46,11 +46,11 @@ def test_inheritance_context_and_modern_shared_types(imported):
 ])
 def test_unknown_constructs_are_explicit(kind, obj, construct):
     with pytest.raises(ValueError, match=f'new-source.json#/new/.*{construct}'):
-        API['Inputs']().check(obj, kind, 'new-source.json#/new')
+        API['check'](obj, kind, 'new-source.json#/new')
 
 
 def test_primitive_table_changes_fail_closed(imported):
     files, _ = imported
     content = files[API['SIMPLE_SOURCE']].replace(b'{ "w:CT_Text", StringValue },', b'{ "w:CT_Text", ComputeType() },')
     with pytest.raises(ValueError, match='unknown_primitive_mapping_syntax'):
-        API['simple_types'](content, API['Inputs']())
+        API['simple_types'](content)
