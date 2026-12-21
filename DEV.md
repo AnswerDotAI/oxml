@@ -14,7 +14,7 @@ Run `maturin develop` after Rust or embedded-descriptor changes to refresh the i
 
 **One native owner of document state, one implementation of document rules, and thin Python bindings.** The Rust core is usable directly without initializing Python:
 
-* `src/xml.rs` stores ordered XML nodes in a mutable arena. It parses with quick-xml 0.42's decoding reader and checks XML well-formedness. Standalone trees, package parts and OPC control XML all use this editor and serializer.
+* `src/xml.rs` stores ordered XML nodes in a mutable arena. It parses with quick-xml's decoding reader and checks XML well-formedness. Standalone trees, package parts and OPC control XML all use this editor and serializer.
 * `src/package.rs` owns ZIP/OPC packages and their loaded XML trees. Cloned handles share native state; reads and saving see edits without Python caches or flushing. Replacement/removal invalidates native part and XML handles. It also manages content types, relationships and custom XML datastores.
 * `src/schema.rs` interprets imported SDK types, content models, lexical constraints, versions and semantic rules. It also resolves contextual types, checks typed properties and determines insertion positions.
 * `src/package_schema.rs` shares declared-part discovery and relationship traversal between validation, story enumeration and document operations.

@@ -2,7 +2,7 @@
 use crate::error::{Error, Result};
 use crate::schema;
 use pyo3::{prelude::*, types::PyBytes};
-use quick_xml::{encoding::DecodingReader, events::{BytesDecl, BytesPI, BytesStart, BytesText, Event}, Reader, Writer, XmlVersion};
+use quick_xml::{encoding::DecodingReader, events::{BytesComment, BytesDecl, BytesPI, BytesStart, BytesText, Event}, Reader, Writer, XmlVersion};
 use serde_json::{json, Value};
 use std::{collections::HashSet, io::Read, ops::Deref, sync::{Arc, RwLock, RwLockReadGuard}};
 
@@ -413,7 +413,9 @@ impl Document {
                 }
             }
             NodeKind::Text(s) => writer.write_event(Event::Text(BytesText::from_escaped(escaped(s, false)))).map_err(error)?,
-            NodeKind::Comment(s) => writer.write_event(Event::Comment(BytesText::from_escaped(s))).map_err(error)?,
+            NodeKind::Comment(s) => {
+                writer.write_event(Event::Comment(BytesComment::new(s).map_err(|i| error(format!("XML comment ends early at byte {i}")))?)).map_err(error)?
+            }
             NodeKind::Pi { target, value } => {
                 let content = if value.is_empty() { target.clone() } else { format!("{target} {value}") };
                 writer.write_event(Event::PI(BytesPI::new(content))).map_err(error)?;
