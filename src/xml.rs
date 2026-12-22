@@ -221,6 +221,13 @@ impl Document {
         if e.namespaces.len() != old_context { self.inherit_namespaces(id); }
         Ok(())
     }
+    pub fn attach_document(&mut self, parent: usize, source: &Document, index: Option<usize>) -> Result<usize> {
+        let name = &source.node(source.root)?.element().ok_or_else(|| error("Expected an XML element"))?.name;
+        let index = match index { Some(i) => i, None => schema::insertion_position(self, parent, &name.uri, &name.local)? };
+        let id = self.import_at(source, source.root, parent, index)?;
+        schema::reorder(self, id, true, false)?;
+        Ok(id)
+    }
     pub fn copy(&mut self, id: usize, parent: usize, index: usize) -> Result<usize> {
         if index > self.sequence(Some(parent))?.len() { return Err(Error::Index("XML content index out of range".into())); }
         self.capacity(self.subtree_size(id, self.depth(Some(parent))?)?)?;
@@ -668,13 +675,7 @@ impl Xml {
         Ok(writer.into_inner())
     }
     pub fn attach_document(&self, parent: usize, source: &Document, index: Option<usize>) -> Result<usize> {
-        let name = &source.node(source.root)?.element().ok_or_else(|| error("Expected an XML element"))?.name;
-        self.edit(|doc| {
-            let index = match index { Some(i) => i, None => schema::insertion_position(doc, parent, &name.uri, &name.local)? };
-            let id = doc.import_at(source, source.root, parent, index)?;
-            schema::reorder(doc, id, true, false)?;
-            Ok(id)
-        })
+        self.edit(|doc| doc.attach_document(parent, source, index))
     }
     pub(crate) fn set_read_only(&self, value: bool) { self.state.write().unwrap().read_only = value; }
     pub(crate) fn insert_fragment(doc: &mut Document, parent: Option<usize>, index: usize, data: &[u8], replacing: Option<usize>) -> Result<Vec<usize>> {
@@ -742,7 +743,7 @@ impl Xml {
     pub fn attribute(&self, id: usize, uri: &str, local: &str) -> Result<Option<String>> {
         let doc = self.read()?;
         let element = doc.node(id)?.element().ok_or_else(|| error("Expected an XML element"))?;
-        Ok(element.attributes.iter().find(|a| a.name.uri == uri && a.name.local == local).map(|a| a.value.clone()))
+        Ok(element.attribute(uri, local).map(str::to_owned))
     }
     pub fn element_ids(&self) -> Result<Vec<usize>> { Ok(self.read()?.element_ids()) }
     pub fn document_children(&self) -> Result<Vec<usize>> { Ok(self.read()?.children.clone()) }

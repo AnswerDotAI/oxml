@@ -19,13 +19,13 @@ class Story:
         part_uri=None,  # Owning package part URI, when known
     ):
         if not isinstance(element, Element): raise TypeError('Story requires a live Element')
-        self._native = _core.NativeStory(element._tree.xml, element.node_id, view)
+        self._native = _core.NativeStory(*element._ref, view)
         self.element, self.part_uri = element, part_uri
     @classmethod
     def _from_native(cls, native, part_uri=None):
         result = cls.__new__(cls)
         result._native, result.part_uri = native, part_uri
-        result.element = Tree._from_native(native.xml)._element(native.element_id)
+        result.element = Tree(native.xml)._element(native.element_id)
         return result
     @property
     def view(self): return self._native.view

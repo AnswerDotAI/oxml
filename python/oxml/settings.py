@@ -13,7 +13,7 @@ class Settings(MutableMapping):
     @property
     def root(self):
         "Live `w:settings` element, created on first use, for settings with children of their own."
-        return Tree._from_native(self._native.root).root
+        return Tree(self._native.root).root
     def __getitem__(self, name): return self._native.get(name)
     def __setitem__(self, name, value): self._native.set(name, value if isinstance(value, bool) else str(value))
     def __delitem__(self, name): self._native.remove(name)

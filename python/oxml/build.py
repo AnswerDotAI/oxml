@@ -47,4 +47,4 @@ e = E('w', attr_ns='w')
 
 def field(instr, text, rpr=None):
     "Build a dirty Word simple field (`w:fldSimple`) with instruction `instr`, cached result `text`, and optional `w:rPr` `rpr`."
-    return Tree._from_native(_core.field(instr, text, None if rpr is None else _bytes(rpr))).root
+    return Tree(_core.field(instr, text, None if rpr is None else _bytes(rpr))).root

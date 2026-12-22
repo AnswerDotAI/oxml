@@ -56,6 +56,8 @@ def test_boolean_getters_share_validation_but_onoff_does_not_trim():
         tree.root.val = not expected
         assert tree.root.val is not expected
     assert Tree(e.b(val='on').bytes()).root.val is True
+    cache = Tree(E('x').cacheHierarchy(attribute='1')).root
+    assert cache.attribute('', 'attribute') == '1' and cache.attribute_ is True
     tree = Tree(e.b(val=' true ').bytes())
     with pytest.raises(ValueError): _ = tree.root.val
     assert tree.validate()['issues']

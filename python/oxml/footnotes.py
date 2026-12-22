@@ -26,14 +26,14 @@ class Footnote:
     "Live handle to one footnote in `footnotes.xml`."
     def __init__(self, footnotes, native): self.footnotes, self._native = footnotes, native
     @property
-    def element(self): return Tree._from_native(self._native.xml)._element(self._native.element_id)
+    def element(self): return Tree(self._native.xml)._element(self._native.element_id)
     @property
     def id(self): return self._native.id
     @property
     def text(self): return self._native.text
     def reference(self):
         "Return a detached `w:r` run carrying this footnote's reference mark."
-        return Tree._from_native(self._native.reference()).root
+        return Tree(self._native.reference()).root
     def delete(self):
         "Remove the footnote and every run referencing it, returning how many references were removed."
         return self._native.delete()

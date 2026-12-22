@@ -59,24 +59,24 @@ class Revision:
     @property
     def date(self): return self.element.attribute(_W, 'date')
     @property
-    def text(self): return _core.revision_info(self.element._tree.xml, self.element.node_id)[0]
+    def text(self): return _core.revision_info(*self.element._ref)[0]
     @property
     def is_boundary(self):
         r"True when this revision records a tracked paragraph-break insertion or deletion (`text == '\n'`)."
-        return _core.revision_info(self.element._tree.xml, self.element.node_id)[1]
+        return _core.revision_info(*self.element._ref)[1]
     @property
     def previous(self):
         "Previous `w:rPr` or `w:pPr` element recorded on a property-change revision."
-        ids = _core.revision_properties(self.element._tree.xml, self.element.node_id)
+        ids = _core.revision_properties(*self.element._ref)
         return self.element._tree._element(ids[1])
     @property
     def current(self):
         "Current `w:rPr` or `w:pPr` element for a property-change revision."
-        ids = _core.revision_properties(self.element._tree.xml, self.element.node_id)
+        ids = _core.revision_properties(*self.element._ref)
         return self.element._tree._element(ids[0])
     def accept(self):
         "Accept this revision in place, consuming its element."
-        _core.revision_apply(self.element._tree.xml, self.element.node_id, True)
+        _core.revision_apply(*self.element._ref, True)
     def reject(self):
         "Reject this revision in place, consuming its element."
-        _core.revision_apply(self.element._tree.xml, self.element.node_id, False)
+        _core.revision_apply(*self.element._ref, False)

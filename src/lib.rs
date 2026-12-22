@@ -49,6 +49,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(definitions::numbering_items, m)?)?;
     m.add_function(wrap_pyfunction!(definitions::numbering_get, m)?)?;
     m.add_function(wrap_pyfunction!(definitions::numbering_add, m)?)?;
+    m.add_function(wrap_pyfunction!(definitions::numbering_insert, m)?)?;
     m.add_function(wrap_pyfunction!(text::split, m)?)?;
     m.add_function(wrap_pyfunction!(text::join_pair, m)?)?;
     m.add_function(wrap_pyfunction!(schema::namespace_bindings, m)?)?;

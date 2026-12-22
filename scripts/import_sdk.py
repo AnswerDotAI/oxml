@@ -8,40 +8,6 @@ from pathlib import Path
 REPO = 'https://github.com/dotnet/Open-XML-SDK'
 HEAD = '431ab05cf160248cc3885a4a766026d4f8243792'
 VERSIONS = 'None Office2007 Office2010 Office2013 Office2016 Office2019 Office2021 Microsoft365'.split()
-KEYS = {k:set(v.split()) for k,v in {
-    'schema': 'TargetNamespace Types Enums',
-    'type': 'Name ClassName Summary Part CompositeType BaseClass IsAbstract IsDerived IsLeafText IsLeafElement Version Attributes Children AdditionalElements Validators Particle',
-    'attribute': 'QName PropertyName Type Version PropertyComments Validators',
-    'child': 'Name PropertyName PropertyComments',
-    'particle': 'Name Kind Namespace Occurs InitialVersion Items RequireFilter',
-    'occurrence': 'Min Max IncludeVersion Version',
-    'validator': 'Arguments Type IsList Name Version UnionId IsInitialVersion',
-    'argument': 'Type Name Value',
-    'enum': 'Type Name Summary Facets Version',
-    'facet': 'Version Comments Value Name',
-    'part': 'Name Base ContentType RelationshipType Target Version Root RootElement Extension Paths Children',
-    'part_child': 'MinOccursIsNonZero MaxOccursGreatThanOne IsDataPartReference ApiName Name HasFixedContent IsSpecialEmbeddedPart',
-    'paths': 'General Word Excel PowerPoint',
-    'namespace': 'Prefix Uri Version',
-    'typed_namespace': 'Prefix Namespace',
-    'typed': 'Name ClassName PartClassName',
-    'semantic': 'Context Test Version App',
-}.items()}
-NESTED = {
-    'schema': {'Types': 'type', 'Enums': 'enum'},
-    'type': {'Attributes': 'attribute', 'Children': 'child', 'Validators': 'validator', 'Particle': 'particle'},
-    'attribute': {'Validators': 'validator'}, 'particle': {'Occurs': 'occurrence', 'Items': 'particle'},
-    'validator': {'Arguments': 'argument'}, 'enum': {'Facets': 'facet'},
-    'part': {'Paths': 'paths', 'Children': 'part_child'},
-}
-VALUES = {
-    ('particle', 'Kind'): 'Element Any Choice Sequence All Group'.split(),
-    ('type', 'CompositeType'): 'Other OneSequence OneChoice OneAll'.split(),
-    ('validator', 'Name'): 'EnumValidator NumberValidator OfficeVersionValidator RequiredValidator StringValidator'.split(),
-    ('argument', 'Type'): 'None Type Integer Version Long Double Boolean String'.split(),
-    ('argument', 'Name'): 'IsId IsNcName IsNonNegative IsPositive IsQName IsRequired IsToken IsUri Length MaxExclusive MaxInclusive MaxLength MinExclusive MinInclusive MinLength Pattern'.split(),
-    ('semantic', 'App'): 'All Word Excel PowerPoint'.split(),
-}
 SIMPLE_TYPES = set('EnumValue ListValue Base64BinaryValue BooleanValue ByteValue DateTimeValue DecimalValue DoubleValue HexBinaryValue Int16Value Int32Value Int64Value IntegerValue OnOffValue SingleValue StringValue TrueFalseValue TrueFalseBlankValue UInt16Value UInt32Value UInt64Value SByteValue'.split())
 ENGINE_BASES = set('OpenXmlElement OpenXmlCompositeElement OpenXmlLeafElement OpenXmlLeafTextElement OpenXmlPartRootElement'.split())
 SIMPLE_SOURCE = 'gen/DocumentFormat.OpenXml.Generator.Models/Generators/Elements/SimpleTypeExtensions.cs'
@@ -52,6 +18,37 @@ CUSTOM_XML_ATTRIBUTES = [
     {'QName': 'w:element', 'PropertyName': 'Element', 'Type': 'StringValue',
      'Validators': [{'Name': 'StringValidator', 'Arguments': [{'Name': 'IsNcName', 'Type': 'Boolean', 'Value': 'True'}]}]},
 ]
+
+
+def _fields(names, **rules):
+    "Bare fields accept any value. A rule names a nested kind or lists allowed values."
+    return dict.fromkeys(names.split()) | rules
+
+
+FIELDS = dict(
+    schema=_fields('TargetNamespace', Types='type', Enums='enum'),
+    type=_fields('Name ClassName Summary Part BaseClass IsAbstract IsDerived IsLeafText IsLeafElement AdditionalElements',
+        CompositeType='Other OneSequence OneChoice OneAll'.split(), Version=VERSIONS,
+        Attributes='attribute', Children='child', Validators='validator', Particle='particle'),
+    attribute=_fields('QName PropertyName PropertyComments', Type=SIMPLE_TYPES, Version=VERSIONS, Validators='validator'),
+    child=_fields('Name PropertyName PropertyComments'),
+    particle=_fields('Name Namespace RequireFilter', Kind='Element Any Choice Sequence All Group'.split(),
+        Occurs='occurrence', InitialVersion=VERSIONS, Items='particle'),
+    occurrence=_fields('Min Max IncludeVersion', Version=VERSIONS),
+    validator=_fields('Type IsList UnionId IsInitialVersion', Arguments='argument', Version=VERSIONS,
+        Name='EnumValidator NumberValidator OfficeVersionValidator RequiredValidator StringValidator'.split()),
+    argument=_fields('Value', Type='None Type Integer Version Long Double Boolean String'.split(),
+        Name=('IsId IsNcName IsNonNegative IsPositive IsQName IsRequired IsToken IsUri Length MaxExclusive MaxInclusive '
+              'MaxLength MinExclusive MinInclusive MinLength Pattern').split()),
+    enum=_fields('Type Name Summary', Facets='facet', Version=VERSIONS),
+    facet=_fields('Comments Value Name', Version=VERSIONS),
+    part=_fields('Name Base ContentType RelationshipType Target Root RootElement Extension', Version=VERSIONS, Paths='paths', Children='part_child'),
+    part_child=_fields('MinOccursIsNonZero MaxOccursGreatThanOne IsDataPartReference ApiName Name HasFixedContent IsSpecialEmbeddedPart'),
+    paths=_fields('General Word Excel PowerPoint'),
+    namespace=_fields('Prefix Uri', Version=VERSIONS),
+    typed_namespace=_fields('Prefix Namespace'),
+    typed=_fields('Name ClassName PartClassName'),
+    semantic=_fields('Context Test', Version=VERSIONS, App='All Word Excel PowerPoint'.split()))
 
 
 def git(repo, *args, binary=False):
@@ -80,16 +77,17 @@ def check(value, kind, source):
 
 def _check_object(obj, kind, source):
     if not isinstance(obj, dict): unknown(source, kind + ':expected_object', obj)
+    fields = FIELDS[kind]
     for key, value in obj.items():
         loc = f'{source}/{key}'
-        if key not in KEYS[kind]: unknown(loc, kind + ':unknown_field', value)
-        allowed = VERSIONS if key in ('Version', 'InitialVersion') else VALUES.get((kind, key))
-        if allowed:
+        if key not in fields: unknown(loc, kind + ':unknown_field', value)
+        rule = fields[key]
+        if isinstance(rule, str): check(value, rule, loc)
+        elif (kind, key) == ('attribute', 'Type'):
+            if value.partition('<')[0] not in rule: unknown(loc, 'unknown_simple_type', value)
+        elif rule:
             values = value.split(', ') if (kind, key) == ('semantic', 'App') else [value]
-            if any(v not in allowed for v in values): unknown(loc, kind + ':unknown_value', value)
-        if (kind, key) == ('attribute', 'Type') and value.partition('<')[0] not in SIMPLE_TYPES:
-            unknown(loc, 'unknown_simple_type', value)
-        if nested := NESTED.get(kind, {}).get(key): check(value, nested, loc)
+            if any(v not in rule for v in values): unknown(loc, kind + ':unknown_value', value)
 
 
 def particles(particle):
