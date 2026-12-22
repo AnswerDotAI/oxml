@@ -21,7 +21,7 @@ class Comment:
     "Live handle to one Word comment or reply."
     def __init__(self, comments, native): self.comments, self._native = comments, native
     @property
-    def element(self): return Tree._from_native(self._native.xml)._element(self._native.element_id)
+    def element(self): return Tree(self._native.xml)._element(self._native.element_id)
     @property
     def id(self): return self._native.id
     @property

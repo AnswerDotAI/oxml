@@ -49,6 +49,8 @@ Automatic placement requires an unambiguous slot for the new child and for every
 
 `element.index` is an element's position in its parent's XML child-node sequence, so `parent(expression, index=sibling.index)` inserts before a sibling and `element.move_to(parent, sibling.index + 1)` moves after one. `element.elements(cls)` yields typed descendant views, like `Tree.elements` scoped to one element. `element.set_attribute(uri, local, value)` declares an unbound namespace with the SDK's prefix for it, and typed attribute setters do the same.
 
+An SDK property with the same name as a Python keyword or an `Element` member has a trailing underscore. For example, `cache.attribute_` is the typed boolean on `x:cacheHierarchy`, while `cache.attribute('', 'attribute')` returns its raw XML spelling.
+
 `Tree.count(cls=Element)` uses native traversal and the same contextual type matching as `Tree.elements`, including the root when it matches. It does not materialize matching IDs or Python views, and reflects the current tree after edits. `element.child(cls)` also looks up direct children natively, returning one typed view or `None`, and rejecting duplicates. Use unpacking for exactly-one assertions rather than counting a materialized iterator.
 
 ## Editing and preservation contracts
@@ -128,7 +130,9 @@ Author/date metadata is explicit. Dates default to UTC and supplied dates must b
 
 Field, REF, detached hyperlink, drawing and footnote-reference factories return native-backed `Element` views. Calling a live parent with one copies its native subtree directly. Embedding one in an `E` expression takes the usual construction-time XML snapshot.
 
-`doc.numbering.add([Level(), Level(format='lowerLetter')])` creates a multilevel list. Reuse the returned instance with `.apply(paragraph, level=...)` to continue it. `.restart(start=...)` creates a separate instance and leaves the original list unchanged.
+`doc.numbering.add([Level(), Level(format='lowerLetter')])` creates a multilevel list. Reuse its instance with `.apply(paragraph, level=...)` to continue it. `.restart(start=...)` copies the instance and adjusts one level before inserting it. This preserves other overrides and leaves the original unchanged.
+
+For custom lists, `doc.numbering.insert(entry)` copies a `w:abstractNum` or `w:num` expression or live element into the numbering part and returns its new ID. Insert the abstract definition first, then refer to its ID in the instance. The caller maps references from the source document. The destination allocates IDs independently for definitions and instances.
 
 `Table.add(body, [['Clause', 'Response']], widths=[4000, 4000])` creates a rectangular table. `Table(element)` exposes rows, cells and row/column edits. Use `Story(cell)` for cell text. Structural operations refuse merged, offset or revised grids. Removal refuses cells containing bookmarks or comments.
 

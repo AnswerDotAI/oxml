@@ -4,10 +4,11 @@ Query live nodes with `Tree.elements`, `Tree.count`, `Element.elements`, and `El
 """
 # - order: 2
 # - title: XML trees and elements
-import json, re
+import json, keyword
 from collections import Counter
 from enum import Enum
 from types import MappingProxyType, SimpleNamespace
+from fastcore.basics import camel2snake
 from fastcore.xml import XML as _Expression
 from . import _core
 
@@ -18,7 +19,9 @@ _prefixes = {uri: prefix for prefix, uri in namespace_uris.items()}
 namespaces = {prefix: SimpleNamespace() for prefix in namespace_uris}
 types, enums = {}, {}
 
-def _snake(name): return re.sub(r'(?<!^)(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])', '_', name).lower()
+def _attr_name(name):
+    key = camel2snake(name)
+    return key+'_' if keyword.iskeyword(key) or key in vars(Element) else key
 
 def _freeze(value):
     if isinstance(value, dict): return MappingProxyType({k: _freeze(v) for k, v in value.items()})
@@ -36,6 +39,8 @@ class Element:
     def node_id(self):
         _core.check_element_type(self._tree.xml, self._id, self.type_id)
         return self._id
+    @property
+    def _ref(self): return self._tree.xml, self.node_id
     @property
     def raw(self):
         "Immutable snapshot of this element's native JSON representation."
@@ -73,7 +78,7 @@ class Element:
     def __call__(self, expression, *, index=None):
         "Attach an expression or copy an element; uses schema order unless `index` is explicit."
         if not isinstance(expression, (_Expression, Element)): raise TypeError('Expected an XML expression or Element')
-        if isinstance(expression, Element): ident = self._tree.xml.attach_element(self.node_id, expression._tree.xml, expression.node_id, index)
+        if isinstance(expression, Element): ident = self._tree.xml.attach_element(self.node_id, *expression._ref, index)
         else: ident = self._tree.xml.attach_xml(self.node_id, expression.bytes(), index)
         return self._tree._element(ident)
 
@@ -83,12 +88,12 @@ class Element:
 
     def child(self, cls):
         "Return the single direct child of type `cls`, or `None`; raises `ValueError` if more than one exists."
-        ident = _core.child_of_type(self._tree.xml, self.node_id, cls.type_id)
+        ident = _core.child_of_type(*self._ref, cls.type_id)
         return None if ident is None else self._tree._element(ident)
 
     def reorder(self, deep=False):
         "Sort direct children (and every rankable descendant when `deep=True`) into Open XML schema order."
-        _core.reorder_children(self._tree.xml, self.node_id, deep)
+        _core.reorder_children(*self._ref, deep)
 
     def replace(self, data):
         "Replace this element in its parent with parsed XML `data`, returning the new live elements."
@@ -97,11 +102,11 @@ class Element:
     def copy_to(self, parent, index=None):
         "Copy this XML subtree into `parent` without remapping package relationships or document-wide IDs."
         if index is None: index = parent._tree.xml.child_count(parent.node_id)
-        return parent._tree._element(self._tree.xml.copy_to(self.node_id, parent._tree.xml, parent.node_id, index))
+        return parent._tree._element(self._tree.xml.copy_to(self.node_id, *parent._ref, index))
 
     def move_to(self, parent, index):
         "Move this element to child `index` of `parent`."
-        self._tree.xml.move_to(self.node_id, parent._tree.xml, parent.node_id, index)
+        self._tree.xml.move_to(self.node_id, *parent._ref, index)
     def delete(self): self._tree.xml.delete(self.node_id)
     def bytes(self): return self._tree.xml.subtree_bytes(self.node_id)
     def __str__(self): return self.bytes().decode()
@@ -134,7 +139,7 @@ for _full_name, _prefix, _name, _members in _core.facade_enums():
     if _prefix in namespaces: setattr(namespaces[_prefix], _name, _cls)
 
 for _id, _prefix, _name, _is_text, _properties in _core.facade_types():
-    _attrs = {_snake(name): _property(name, _attribute_type(kind)) for name, kind in _properties}
+    _attrs = {_attr_name(name): _property(name, _attribute_type(kind)) for name, kind in _properties}
     _attrs.update(type_id=_id, __module__=__name__, __slots__=())
     if _is_text: _attrs['value'] = _value_property()
     _cls = types[_id] = type(_name, (Element,), _attrs)
@@ -142,15 +147,18 @@ for _id, _prefix, _name, _is_text, _properties in _core.facade_types():
 
 w = namespaces['w']
 
+class _Definition:
+    def __init__(self, native): self._native = native
+    @property
+    def element(self): return Tree(self._native.xml)._element(self._native.node_id)
+    @property
+    def id(self): return self._native.id
+
 class Tree:
     "Live Python view of one native XML tree, standalone or owned by a package part."
-    def __init__(self, data): self.xml = _core.Xml(data.bytes() if isinstance(data, _Expression) else data)
-
-    @classmethod
-    def _from_native(cls, xml):
-        tree = cls.__new__(cls)
-        tree.xml = xml
-        return tree
+    def __init__(self, data):
+        if isinstance(data, _Expression): data = data.bytes()
+        self.xml = data if isinstance(data, _core.Xml) else _core.Xml(data)
 
     def _element(self, index): return types.get(_core.element_type(self.xml, index), Element)(self, index)
     def _elements(self, ids): return [self._element(i) for i in ids if self.xml.is_element(i)]

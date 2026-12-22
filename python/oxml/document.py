@@ -116,9 +116,9 @@ class Part:
     @property
     def content_type(self): return self._native.content_type
     @property
-    def xml(self): return Tree._from_native(self._native.xml)
+    def xml(self): return Tree(self._native.xml)
     def read_bytes(self): return self._native.read_bytes()
     def replace(self, data): return Part(self._native.replace(data))
     def add_image(self, data, *, width=None, height=None, description='', content_type=None):
         "Embed image bytes and return detached drawing XML; EMU sizes default to the image's own size at its resolution, and one given size keeps the aspect ratio."
-        return Tree._from_native(self._native.add_image(data, content_type, width, height, description)).root
+        return Tree(self._native.add_image(data, content_type, width, height, description)).root

@@ -206,6 +206,30 @@ impl Level {
         set_word_attribute(doc, ind, "hanging", &self.hanging.to_string())
     }
 }
+fn assign_number(doc: &Document, entry: &mut Document, tag: &str) -> Result<i64> {
+    let root = entry.root;
+    let attr = format!("{tag}Id");
+    let id = next_id(doc, doc.root, tag, &attr, i64::from(tag == "num"))?;
+    set_word_attribute(entry, root, &attr, &id.to_string())?;
+    if word_attribute(entry, root, "durableId").is_some() {
+        let durable = next_id(doc, doc.root, tag, "durableId", 1)?;
+        set_word_attribute(entry, root, "durableId", &durable.to_string())?;
+    }
+    Ok(id)
+}
+#[pyfunction]
+pub fn numbering_insert(package: &Package, source: &Xml, id: usize) -> Result<i64> {
+    let mut entry = source.read()?.subtree(id)?;
+    let tag = match name(&entry, entry.root) {
+        Some("abstractNum") => "abstractNum", Some("num") => "num", _ => return Err(invalid("Expected w:abstractNum or w:num"))
+    };
+    let xml = part_xml(package, "NumberingDefinitionsPart", true)?.unwrap();
+    xml.edit(|doc| {
+        let id = assign_number(doc, &mut entry, tag)?;
+        doc.attach_document(doc.root, &entry, None)?;
+        Ok(id)
+    })
+}
 #[pyclass(module = "oxml._core")]
 pub struct NumberingInstance { package: Package, #[pyo3(get)] pub xml: Xml, #[pyo3(get)] pub node_id: usize }
 impl NumberingInstance {
@@ -259,21 +283,17 @@ impl NumberingInstance {
         integer(start, "start", i32::MAX.into())?;
         let node_id = self.xml.edit(|doc| {
             self.check_level(doc, level)?;
-            if let Some(id) = find_id(doc, self.node_id, "lvlOverride", "ilvl", level)? { unique_child(doc, id, "startOverride")?; }
-            let ident = next_id(doc, doc.root, "num", "numId", 1)?;
-            let durable = if word_attribute(doc, self.node_id, "durableId").is_some() { Some(next_id(doc, doc.root, "num", "durableId", 1)?) } else { None };
-            let position = schema::insertion_position(doc, doc.root, W, "num")?;
-            let id = doc.copy(self.node_id, doc.root, position)?;
-            set_word_attribute(doc, id, "numId", &ident.to_string())?;
-            if let Some(durable) = durable { set_word_attribute(doc, id, "durableId", &durable.to_string())?; }
-            let override_id = if let Some(id) = find_id(doc, id, "lvlOverride", "ilvl", level)? { id } else {
-                let position = schema::insertion_position(doc, id, W, "lvlOverride")?;
-                let c = doc.insert_kind(id, position, NodeKind::Element(text::word_element("lvlOverride")))?;
-                set_word_attribute(doc, c, "ilvl", &level.to_string())?;
-                c
+            let mut copy = doc.subtree(self.node_id)?;
+            let root = copy.root;
+            let override_id = if let Some(id) = find_id(&copy, root, "lvlOverride", "ilvl", level)? { id } else {
+                let position = schema::insertion_position(&mut copy, root, W, "lvlOverride")?;
+                let id = copy.insert_kind(root, position, NodeKind::Element(text::word_element("lvlOverride")))?;
+                set_word_attribute(&mut copy, id, "ilvl", &level.to_string())?;
+                id
             };
-            set_value(doc, override_id, "startOverride", &start.to_string())?;
-            Ok(id)
+            set_value(&mut copy, override_id, "startOverride", &start.to_string())?;
+            assign_number(doc, &mut copy, "num")?;
+            doc.attach_document(doc.root, &copy, None)
         })?;
         Ok(Self { package: self.package.clone(), xml: self.xml.clone(), node_id })
     }
@@ -306,16 +326,13 @@ pub fn numbering_add(package: &Package, levels: Vec<Level>) -> Result<NumberingI
     for (index, level) in levels.iter().enumerate() { level.append(&mut source, root, index)?; }
     let xml = part_xml(package, "NumberingDefinitionsPart", true)?.unwrap();
     let node_id = xml.edit(|doc| {
-        let abstract_id = next_id(doc, doc.root, "abstractNum", "abstractNumId", 0)?;
-        let ident = next_id(doc, doc.root, "num", "numId", 1)?;
-        set_word_attribute(&mut source, root, "abstractNumId", &abstract_id.to_string())?;
-        let position = schema::insertion_position(doc, doc.root, W, "abstractNum")?;
-        text::attach(doc, doc.root, position, &source)?;
-        let position = schema::insertion_position(doc, doc.root, W, "num")?;
-        let id = doc.insert_kind(doc.root, position, NodeKind::Element(text::word_element("num")))?;
-        set_word_attribute(doc, id, "numId", &ident.to_string())?;
-        append_value(doc, id, "abstractNumId", &abstract_id.to_string())?;
-        Ok(id)
+        let abstract_id = assign_number(doc, &mut source, "abstractNum")?;
+        let mut instance = Document::from_element(text::word_element("num"));
+        let root = instance.root;
+        append_value(&mut instance, root, "abstractNumId", &abstract_id.to_string())?;
+        assign_number(doc, &mut instance, "num")?;
+        doc.attach_document(doc.root, &source, None)?;
+        doc.attach_document(doc.root, &instance, None)
     })?;
     Ok(NumberingInstance { package: package.clone(), xml, node_id })
 }
