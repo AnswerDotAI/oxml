@@ -4,7 +4,7 @@ use crate::schema;
 use pyo3::{prelude::*, types::PyBytes};
 use quick_xml::{encoding::DecodingReader, events::{BytesComment, BytesDecl, BytesPI, BytesStart, BytesText, Event}, Reader, Writer, XmlVersion};
 use serde_json::{json, Value};
-use std::{collections::HashSet, io::Read, ops::Deref, sync::{Arc, RwLock, RwLockReadGuard}};
+use std::{collections::{HashMap, HashSet}, io::Read, ops::Deref, sync::{Arc, RwLock, RwLockReadGuard}};
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
@@ -35,9 +35,19 @@ fn valid_name(value: &str, colon: bool) -> bool {
         && chars.all(|c| name_start(c) || colon && c == ':' || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}'))
 }
 pub(crate) fn check_local(value: &str) -> Result<()> { if !valid_name(value, false) { return Err(error(format!("Invalid XML local name {value:?}"))); } Ok(()) }
-fn base_namespaces() -> Vec<(String, String)> { vec![("".into(), "".into()), ("xml".into(), XML_NS.into())] }
+/// Prefix bindings in scope. An element that declares none shares its parent's list.
+pub type Namespaces = Arc<Vec<(String, String)>>;
+fn base_namespaces() -> Namespaces { vec![("".into(), "".into()), ("xml".into(), XML_NS.into())].into() }
+fn context_size(namespaces: &[(String, String)]) -> usize { namespaces.iter().map(|(prefix, uri)| prefix.len() + uri.len()).sum() }
 fn binding<'a>(namespaces: &'a [(String, String)], prefix: &str) -> Option<&'a str> {
     namespaces.iter().find(|(p, _)| p == prefix).map(|(_, uri)| uri.as_str())
+}
+/// Bindings of `own` plus those only in `inherited`, sharing either list when it already holds them all.
+fn merge_namespaces(own: &Namespaces, inherited: &Namespaces) -> Namespaces {
+    if own.iter().all(|(prefix, uri)| binding(inherited, prefix) == Some(uri)) { return inherited.clone(); }
+    let mut result = own.clone();
+    for (prefix, uri) in inherited.iter() { if binding(own, prefix).is_none() { Arc::make_mut(&mut result).push((prefix.clone(), uri.clone())); } }
+    result
 }
 fn check_binding(prefix: &str, uri: &str) -> Result<()> {
     if !prefix.is_empty() { check_local(prefix)?; }
@@ -48,8 +58,10 @@ fn check_binding(prefix: &str, uri: &str) -> Result<()> {
     }
     Ok(())
 }
-fn bind(namespaces: &mut Vec<(String, String)>, prefix: &str, uri: &str) -> Result<()> {
+fn bind(namespaces: &mut Namespaces, prefix: &str, uri: &str) -> Result<()> {
     check_binding(prefix, uri)?;
+    if binding(namespaces, prefix) == Some(uri) { return Ok(()); }
+    let namespaces = Arc::make_mut(namespaces);
     if let Some((_, old)) = namespaces.iter_mut().find(|(p, _)| p == prefix) { *old = uri.into(); }
     else { namespaces.push((prefix.into(), uri.into())); }
     Ok(())
@@ -85,7 +97,7 @@ pub struct Attribute { pub name: Name, pub value: String }
 pub struct Element {
     pub name: Name, pub attributes: Vec<Attribute>,
     /// Full context, not just prefixes found in names: opaque values may use any binding.
-    pub namespaces: Vec<(String, String)>,
+    pub namespaces: Namespaces,
 }
 impl Element {
     pub fn attribute(&self, uri: &str, local: &str) -> Option<&str> {
@@ -383,13 +395,16 @@ impl Document {
     }
     // Existing contexts win: names and opaque QName values retain their meaning after moves.
     pub(crate) fn inherit_namespaces(&mut self, id: usize) {
+        // Most elements share a list, so merge each pair of lists once. Keep the old list alive so that its address stays unique.
+        let mut merged: HashMap<_, (Namespaces, Namespaces)> = HashMap::new();
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
             let parent = self.nodes[id].as_ref().unwrap().parent;
             let inherited = parent.and_then(|p| self.nodes[p].as_ref().unwrap().element()).map(|e| e.namespaces.clone());
             let node = self.nodes[id].as_mut().unwrap();
             if let (Some(inherited), NodeKind::Element(e)) = (inherited, &mut node.kind) {
-                for (prefix, uri) in inherited { if e.namespace(&prefix).is_none() { e.namespaces.push((prefix, uri)); } }
+                let key = (Arc::as_ptr(&e.namespaces), Arc::as_ptr(&inherited));
+                e.namespaces = merged.entry(key).or_insert_with(|| (merge_namespaces(&e.namespaces, &inherited), e.namespaces.clone())).0.clone();
             }
             stack.extend(node.children.iter().copied());
         }
@@ -400,14 +415,15 @@ impl Document {
         self.root = roots[0];
         Ok(())
     }
-    fn write_node(&self, writer: &mut Writer<Vec<u8>>, id: usize, inherited: &[(String, String)]) -> Result<()> {
+    fn write_node(&self, writer: &mut Writer<Vec<u8>>, id: usize, inherited: &Namespaces) -> Result<()> {
         let node = self.node(id)?;
         match &node.kind {
             NodeKind::Element(e) => {
                 let name = e.name.lexical();
                 let mut content = name.clone();
-                for (prefix, uri) in &e.namespaces {
-                    if binding(inherited, prefix) == Some(uri.as_str()) { continue; }
+                let declared = if Arc::ptr_eq(inherited, &e.namespaces) { &[] } else { e.namespaces.as_slice() };
+                for (prefix, uri) in declared {
+                    if binding(inherited, prefix) == Some(uri) { continue; }
                     let key = if prefix.is_empty() { "xmlns".into() } else { format!("xmlns:{prefix}") };
                     content.push_str(&format!(" {key}=\"{}\"", escaped(uri, true)));
                 }
@@ -432,7 +448,9 @@ impl Document {
         Ok(())
     }
     pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        let context_bytes: usize = self.nodes.iter().flatten().filter_map(Node::element).flat_map(|e| &e.namespaces).map(|(p, uri)| p.len() + uri.len()).sum();
+        let mut seen = HashSet::new();
+        let context_bytes: usize = self.nodes.iter().flatten().filter_map(Node::element).filter(|e| seen.insert(Arc::as_ptr(&e.namespaces)))
+            .map(|e| context_size(&e.namespaces)).sum();
         if context_bytes > MAX_CONTEXT { return Err(error("XML exceeds the 64 MiB namespace-context limit")); }
         let mut writer = Writer::new(Vec::new());
         if let Some(d) = &self.declaration { writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), d.standalone.as_deref()))).map_err(error)?; }
@@ -457,7 +475,7 @@ impl Document {
             row["prefix"] = json!(e.name.prefix);
             row["attributes"] = json!(e.attributes.iter().map(|a| [&a.name.uri, &a.name.local, &a.value]).collect::<Vec<_>>());
             row["attribute_prefixes"] = json!(e.attributes.iter().map(|a| &a.name.prefix).collect::<Vec<_>>());
-            row["namespaces"] = json!(e.namespaces);
+            row["namespaces"] = json!(*e.namespaces);
             row["content"] = json!(content);
             row["text"] = json!(node
                 .children
@@ -523,21 +541,26 @@ fn check_comment(value: &str) -> Result<()> {
     if value.contains("--") || value.ends_with('-') { return Err(error("Invalid XML comment")); }
     Ok(())
 }
-fn parse_encoded(source: &str, encoding: &str, max_depth: usize) -> Result<Document> {
+/// Parse a document, or a sequence of nodes when `context` supplies the bindings in scope around them.
+fn parse_encoded(source: &str, encoding: &str, max_depth: usize, context: Option<Namespaces>) -> Result<Document> {
     check_value(source)?;
     let mut reader = Reader::from_str(source);
     reader.config_mut().check_comments = true;
     let mut doc = Document { nodes: Vec::new(), root: 0, children: Vec::new(), declaration: None, mutation: 0 };
     let mut stack = Vec::new();
     let mut context_bytes = 0;
+    let fragment = context.is_some();
+    let context = context.unwrap_or_else(base_namespaces);
     loop {
         let at = reader.buffer_position();
         let event = reader.read_event().map_err(error)?;
         let parent = stack.last().copied();
+        let outside = parent.is_none() && !fragment;
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => {
                 if stack.len() >= max_depth { return Err(error("XML exceeds the depth limit of 256")); }
-                let mut namespaces = match parent { Some(id) => doc.node(id)?.element().unwrap().namespaces.clone(), None => base_namespaces() };
+                let inherited = match parent { Some(id) => &doc.node(id)?.element().unwrap().namespaces, None => &context };
+                let mut namespaces = inherited.clone();
                 let attrs = attributes(start)?;
                 for (key, value) in &attrs {
                     if key == "xmlns" { bind(&mut namespaces, "", value)?; }
@@ -546,7 +569,7 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize) -> Result<Docum
                         bind(&mut namespaces, prefix, value)?;
                     }
                 }
-                context_bytes += namespaces.iter().map(|(p, uri)| p.len() + uri.len()).sum::<usize>();
+                if !Arc::ptr_eq(inherited, &namespaces) { context_bytes += context_size(&namespaces); }
                 if context_bytes > MAX_CONTEXT { return Err(error("XML exceeds the 64 MiB namespace-context limit")); }
                 let name = Name::resolve(start.name().as_ref(), &namespaces, false)?;
                 let mut attributes = Vec::new();
@@ -564,15 +587,15 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize) -> Result<Docum
             Event::Text(text) => {
                 if text.as_ref().contains("]]>") { return Err(error("Literal ']]>' in XML text")); }
                 let value = text.xml10_content().into_owned();
-                if parent.is_none() && !value.chars().all(space) { return Err(error("Character data outside the document element")); }
+                if outside && !value.chars().all(space) { return Err(error("Character data outside the document element")); }
                 doc.append_text(parent, value)?;
             }
             Event::CData(text) => {
-                if parent.is_none() { return Err(error("CDATA outside the document element")); }
+                if outside { return Err(error("CDATA outside the document element")); }
                 doc.append_text(parent, text.xml10_content().into_owned())?;
             }
             Event::GeneralRef(reference) => {
-                if parent.is_none() { return Err(error("Entity reference outside the document element")); }
+                if outside { return Err(error("Entity reference outside the document element")); }
                 let value = if let Some(c) = reference.resolve_char_ref().map_err(error)? { c.to_string() } else {
                     quick_xml::escape::resolve_predefined_entity(reference.as_ref()).ok_or_else(|| error("DTD and custom entities are disabled"))?.into()
                 };
@@ -591,7 +614,7 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize) -> Result<Docum
                 doc.add(parent, NodeKind::Pi { target: pi.target().into(), value })?;
             }
             Event::Decl(d) => {
-                if at != 0 || doc.declaration.is_some() { return Err(error("XML declaration must occur at the start")); }
+                if fragment || at != 0 || doc.declaration.is_some() { return Err(error("XML declaration must occur at the start")); }
                 doc.declaration = Some(declaration(&d, encoding)?);
             }
             Event::DocType(_) => return Err(error("DTD processing is disabled")),
@@ -599,7 +622,7 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize) -> Result<Docum
         }
     }
     if !stack.is_empty() { return Err(error("Unclosed XML element")); }
-    doc.set_root()?;
+    if !fragment { doc.set_root()?; }
     Ok(doc)
 }
 fn decode(data: &[u8]) -> Result<(String, String)> {
@@ -615,16 +638,7 @@ pub(crate) fn parse_bytes_limited(data: &[u8], max_bytes: usize, max_depth: usiz
     if data.len() > max_bytes { return Err(error("XML exceeds the input byte limit")); }
     let (source, encoding) = decode(data)?;
     if source.len() > max_bytes { return Err(error("XML exceeds the decoded byte limit")); }
-    parse_encoded(&source, &encoding, max_depth)
-}
-fn fragment(data: &[u8], namespaces: &[(String, String)]) -> Result<Document> {
-    let (source, _) = decode(data)?;
-    let mut opening = String::from("<fragment");
-    for (prefix, uri) in namespaces {
-        let name = if prefix.is_empty() { "xmlns".into() } else { format!("xmlns:{prefix}") };
-        opening.push_str(&format!(" {name}=\"{}\"", escaped(uri, true)));
-    }
-    parse_encoded(&format!("{opening}>{source}</fragment>"), "UTF-8", MAX_DEPTH + 1)
+    parse_encoded(&source, &encoding, max_depth, None)
 }
 
 struct XmlState { document: Document, cached_bytes: Option<Vec<u8>>, revision: u64, live: bool, read_only: bool }
@@ -641,6 +655,10 @@ impl Deref for XmlRead<'_> {
 impl Xml {
     pub fn from_document(document: Document) -> Self {
         Self { state: Arc::new(RwLock::new(XmlState { document, cached_bytes: None, revision: 0, live: true, read_only: false })) }
+    }
+    pub(crate) fn from_bytes_limited(data: &[u8], max_bytes: usize, max_depth: usize) -> Result<Self> {
+        let document = parse_bytes_limited(data, max_bytes, max_depth)?;
+        Ok(Self { state: Arc::new(RwLock::new(XmlState { document, cached_bytes: Some(data.to_vec()), revision: 0, live: true, read_only: false })) })
     }
     pub fn read(&self) -> Result<XmlRead<'_>> {
         let state = self.state.read().map_err(|_| error("XML state lock was poisoned"))?;
@@ -671,7 +689,7 @@ impl Xml {
         if doc.node(id)?.element().is_none() { return Err(error("Expected an XML element")); }
         let mut writer = Writer::new(Vec::new());
         // Include an empty default binding: the destination may have a nonempty default.
-        doc.write_node(&mut writer, id, &[("xml".into(), XML_NS.into())])?;
+        doc.write_node(&mut writer, id, &vec![("xml".into(), XML_NS.into())].into())?;
         Ok(writer.into_inner())
     }
     pub fn attach_document(&self, parent: usize, source: &Document, index: Option<usize>) -> Result<usize> {
@@ -681,8 +699,8 @@ impl Xml {
     pub(crate) fn insert_fragment(doc: &mut Document, parent: Option<usize>, index: usize, data: &[u8], replacing: Option<usize>) -> Result<Vec<usize>> {
         if index > doc.sequence(parent)?.len() { return Err(Error::Index("XML content index out of range".into())); }
         let namespaces = match parent { Some(id) => doc.node(id)?.element().unwrap().namespaces.clone(), None => base_namespaces() };
-        let source = fragment(data, &namespaces)?;
-        let roots = &source.node(source.root)?.children;
+        let source = parse_encoded(&decode(data)?.0, "UTF-8", MAX_DEPTH, Some(namespaces))?;
+        let roots = &source.children;
         let depth = doc.depth(parent)?;
         let count = roots.iter().map(|id| source.subtree_size(*id, depth)).collect::<Result<Vec<_>>>()?.iter().sum();
         doc.capacity(count)?;
@@ -710,10 +728,7 @@ impl Xml {
 #[pymethods]
 impl Xml {
     #[new]
-    pub fn new(data: &[u8]) -> Result<Self> {
-        let document = parse_bytes(data)?;
-        Ok(Self { state: Arc::new(RwLock::new(XmlState { document, cached_bytes: Some(data.to_vec()), revision: 0, live: true, read_only: false })) })
-    }
+    pub fn new(data: &[u8]) -> Result<Self> { Self::from_bytes_limited(data, MAX_BYTES, MAX_DEPTH) }
     #[getter]
     pub fn root(&self) -> Result<usize> { Ok(self.read()?.root) }
     #[getter]

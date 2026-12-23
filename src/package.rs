@@ -118,61 +118,68 @@ fn required<'a>(element: &'a Element, name: &str) -> Result<&'a str> {
     element.attribute("", name).filter(|s| !s.is_empty()).ok_or_else(|| invalid(format!("Missing {name} on OPC {}", element.name.local)))
 }
 
-// OPC-specific rules and edits over the same XML tree used for document parts.
-struct Metadata { doc: Document }
-impl Metadata {
-    fn read(data: &[u8], relationships: bool) -> Result<Self> {
-        let doc = xml::parse_bytes_limited(data, MAX_METADATA as usize, 129)?;
-        let root = doc.node(doc.root)?.element().unwrap();
-        let (namespace, name) = if relationships { (REL_NS, "Relationships") } else { (CT_NS, "Types") };
-        if root.name.uri != namespace || root.name.local != name { return Err(invalid("Invalid OPC metadata root")); }
-        let result = Self { doc };
-        for &id in &result.doc.node(result.doc.root)?.children {
-            let node = result.doc.node(id)?;
-            match &node.kind {
-                NodeKind::Element(e) if e.name.uri == namespace => {
-                    if if relationships { e.name.local != "Relationship" }
-                       else { !["Default", "Override"].contains(&e.name.local.as_str()) } {
-                        return Err(invalid(format!("Unsupported OPC metadata element: {}", e.name.local)));
-                    }
-                    for &child in &node.children {
-                        match &result.doc.node(child)?.kind {
-                            NodeKind::Element(_) => return Err(invalid("OPC metadata records cannot contain elements")),
-                            NodeKind::Text(t) if !t.trim().is_empty() => return Err(invalid("Unexpected text in OPC metadata")), _ => ()
-                        }
+fn is_metadata(uri: &str) -> bool { uri.eq_ignore_ascii_case(TYPES) || rels_source(uri).is_some() }
+
+/// Check content types, or the relationships of the part `source`.
+fn check_metadata(doc: &Document, source: Option<&str>) -> Result<()> {
+    let root = doc.node(doc.root)?;
+    let name = &root.element().unwrap().name;
+    let (namespace, local, kinds): (_, _, &[&str]) =
+        if source.is_some() { (REL_NS, "Relationships", &["Relationship"]) } else { (CT_NS, "Types", &["Default", "Override"]) };
+    if name.uri != namespace || name.local != local { return Err(invalid("Invalid OPC metadata root")); }
+    for &id in &root.children {
+        let node = doc.node(id)?;
+        match &node.kind {
+            NodeKind::Element(e) if e.name.uri == namespace => {
+                if !kinds.contains(&e.name.local.as_str()) { return Err(invalid(format!("Unsupported OPC metadata element: {}", e.name.local))); }
+                for &child in &node.children {
+                    match &doc.node(child)?.kind {
+                        NodeKind::Element(_) => return Err(invalid("OPC metadata records cannot contain elements")),
+                        NodeKind::Text(t) if !t.trim().is_empty() => return Err(invalid("Unexpected text in OPC metadata")), _ => ()
                     }
                 }
-                NodeKind::Text(t) if !t.trim().is_empty() => return Err(invalid("Unexpected text in OPC metadata")),
-                _ => (),
             }
+            NodeKind::Text(t) if !t.trim().is_empty() => return Err(invalid("Unexpected text in OPC metadata")),
+            _ => (),
         }
-        Ok(result)
     }
-
-    fn records(&self) -> impl Iterator<Item = (usize, &Element)> {
-        let root = self.doc.node(self.doc.root).unwrap();
-        let namespace = &root.element().unwrap().name.uri;
-        root.children.iter().filter_map(move |&id| {
-            let element = self.doc.node(id).unwrap().element()?;
-            (element.name.uri == *namespace).then_some((id, element))
-        })
-    }
-
-    fn write(mut self, remove: &[usize], append: Option<(&str, &[(&str, &str)])>) -> Result<Vec<u8>> {
-        for &id in remove { self.doc.remove(id)?; }
-        if let Some((local, attrs)) = append {
-            let root = self.doc.node(self.doc.root)?.element().unwrap();
-            let name = Name { uri: root.name.uri.clone(), prefix: root.name.prefix.clone(), local: local.into() };
-            let attributes = attrs.iter()
-                .map(|&(local, value)| Attribute { name: Name { uri: String::new(), prefix: String::new(), local: local.into() }, value: value.into() })
-                .collect();
-            let element = Element { name, attributes, namespaces: root.namespaces.clone() };
-            self.doc.add(Some(self.doc.root), NodeKind::Element(element))?;
+    let mut keys = HashSet::new();
+    for (_, record) in records(doc) {
+        let kind = record.name.local.as_str();
+        if let Some(source) = source {
+            if !keys.insert((kind, required(record, "Id")?.to_string())) { return Err(invalid("Duplicate relationship Id within one source part")); }
+            required(record, "Type")?;
+            let target = required(record, "Target")?;
+            match record.attribute("", "TargetMode").unwrap_or("Internal") {
+                "Internal" => { resolve_target(source, target)?; } "External" => (), _ => return Err(invalid("Invalid relationship TargetMode"))
+            }
+        } else {
+            let key = required(record, if kind == "Default" { "Extension" } else { "PartName" })?;
+            if kind == "Override" { part_uri(key)?; }
+            if !keys.insert((kind, key.to_ascii_lowercase())) { return Err(invalid("Duplicate content-type record")); }
+            required(record, "ContentType")?;
         }
-        let data = self.doc.serialize()?;
-        if data.len() as u64 > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
-        Ok(data)
     }
+    Ok(())
+}
+
+fn records(doc: &Document) -> impl Iterator<Item = (usize, &Element)> {
+    let root = doc.node(doc.root).unwrap();
+    let namespace = &root.element().unwrap().name.uri;
+    root.children.iter().filter_map(move |&id| {
+        let element = doc.node(id).unwrap().element()?;
+        (element.name.uri == *namespace).then_some((id, element))
+    })
+}
+
+fn append_record(doc: &mut Document, local: &str, attributes: &[(&str, &str)]) -> Result<()> {
+    let root = doc.node(doc.root)?.element().unwrap();
+    let name = Name { uri: root.name.uri.clone(), prefix: root.name.prefix.clone(), local: local.into() };
+    let attributes = attributes.iter()
+        .map(|&(local, value)| Attribute { name: Name { uri: String::new(), prefix: String::new(), local: local.into() }, value: value.into() }).collect();
+    let element = Element { name, attributes, namespaces: root.namespaces.clone() };
+    doc.add(Some(doc.root), NodeKind::Element(element))?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -190,7 +197,7 @@ impl PackageData {
         let mut archive = ZipArchive::new(Cursor::new(original.clone())).map_err(zip_error)?;
         if archive.len() != count { return Err(invalid("Duplicate ZIP entry names are forbidden")); }
         if archive.offset() != 0 { return Err(invalid("Prefixed/self-extracting ZIP archives are unsupported")); }
-        let mut names = BTreeMap::new();
+        let (mut names, mut directories) = (BTreeMap::new(), Vec::new());
         let (mut total, mut ranges) = (0_u64, Vec::new());
         let central = archive.central_directory_start();
         for i in 0..archive.len() {
@@ -214,6 +221,7 @@ impl PackageData {
             if str::from_utf8(entry.name_raw()).ok() != Some(name.as_ref()) { return Err(invalid("Non-UTF-8 ZIP entry names are unsupported")); }
             let uri = format!("/{}", name.strip_suffix('/').unwrap_or(name.as_ref()));
             part_uri(&uri)?;
+            if entry.is_dir() { directories.push(uri.to_ascii_lowercase()); }
             if names.insert(uri.to_ascii_lowercase(), uri).is_some() { return Err(invalid("Duplicate/equivalent OPC part names are forbidden")); }
             if entry.size() > MAX_PART { return Err(invalid("ZIP entry exceeds the 256 MiB uncompressed limit")); }
             total = total.checked_add(entry.size()).ok_or_else(|| invalid("ZIP size overflow"))?;
@@ -226,24 +234,22 @@ impl PackageData {
         ranges.sort_unstable();
         if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) { return Err(invalid("Overlapping ZIP entries are forbidden")); }
         // Directories are ZIP records, not OPC parts; preserve them only as raw entries.
-        for i in 0..archive.len() {
-            let entry = archive.by_index_raw(i).map_err(zip_error)?;
-            if entry.is_dir() { names.remove(&format!("/{}", entry.name().map_err(zip_error)?.trim_end_matches('/')).to_ascii_lowercase()); }
-        }
+        for uri in directories { names.remove(&uri); }
         let mut package = Self { original, archive, names, changes: BTreeMap::new(), main: String::new(), signed: false, loaded: BTreeMap::new(),
             generations: BTreeMap::new(), next_drawing_id: 0 };
-        let types = package.types()?;
-        package.signed = types.records().map(|(_, r)| r).any(|r| r.attribute("", "ContentType").is_some_and(|s| s.contains("digital-signature")));
-        for uri in package.names.values() {
+        let types = package.metadata(TYPES)?;
+        package.signed = records(&*types.read()?).any(|(_, r)| r.attribute("", "ContentType").is_some_and(|s| s.contains("digital-signature")));
+        for uri in package.part_names() {
             if uri.to_ascii_lowercase().starts_with("/_xmlsignatures/") { package.signed = true; }
-            if let Some(source) = rels_source(uri) {
-                for rel in package.rels(&source)?.1 { if rel.kind.contains("/digital-signature/") { package.signed = true; } }
+            if let Some(source) = rels_source(&uri) {
+                for rel in package.rels(&source)? { if rel.kind.contains("/digital-signature/") { package.signed = true; } }
             }
         }
-        let mains: Vec<_> = package.rels("/")?.1.into_iter().filter(|r| r.kind == OFFICE_REL || r.kind == STRICT_REL).collect();
+        let mains: Vec<_> = package.rels("/")?.into_iter().filter(|r| r.kind == OFFICE_REL || r.kind == STRICT_REL).collect();
         if mains.len() != 1 || mains[0].mode != "Internal" { return Err(invalid("DOCX needs exactly one internal officeDocument package relationship")); }
         package.main = package.existing(&resolve_target("/", &mains[0].target)?)?;
-        if package.content_type(&package.main)? != MAIN_CT { return Err(invalid("The officeDocument part is not a DOCX document main part")); }
+        let main = package.main.clone();
+        if package.content_type(&main)? != MAIN_CT { return Err(invalid("The officeDocument part is not a DOCX document main part")); }
         Ok(package)
     }
 
@@ -260,7 +266,7 @@ impl PackageData {
         let mut archive = self.archive.clone();
         let mut entry = archive.by_name(&name[1..]).map_err(zip_error)?;
         let expected = entry.size();
-        if (name == TYPES || rels_source(&name).is_some()) && expected > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
+        if is_metadata(&name) && expected > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
         let mut data = Vec::new();
         (&mut entry).take(expected + 1).read_to_end(&mut data).map_err(zip_error)?;
         if data.len() as u64 != expected || data.len() as u64 > MAX_PART { return Err(invalid("ZIP payload size does not match the bounded index")); }
@@ -295,7 +301,7 @@ impl PackageData {
     fn ordinary(&self, uri: &str) -> Result<()> {
         self.editable()?;
         part_uri(uri)?;
-        if uri.eq_ignore_ascii_case(TYPES) || rels_source(uri).is_some() { return Err(invalid("Use content-type/relationship operations for OPC metadata")); }
+        if is_metadata(uri) { return Err(invalid("Use content-type/relationship operations for OPC metadata")); }
         if uri.to_ascii_lowercase().starts_with("/_xmlsignatures/") { return Err(invalid("Creating digital signatures is unsupported")); }
         Ok(())
     }
@@ -305,45 +311,39 @@ impl PackageData {
         self.changes.insert(name, Some(data));
     }
 
-    fn types(&self) -> Result<Metadata> {
-        let metadata = Metadata::read(&self.data(TYPES)?, false)?;
-        let mut keys = HashSet::new();
-        for (_, record) in metadata.records() {
-            let key = required(record, if record.name.local == "Default" { "Extension" } else { "PartName" })?;
-            if record.name.local == "Override" { part_uri(key)?; }
-            if !keys.insert((record.name.local.clone(), key.to_ascii_lowercase())) { return Err(invalid("Duplicate content-type record")); }
-            required(record, "ContentType")?;
-        }
-        Ok(metadata)
+    /// Live OPC metadata, parsed and checked on first use. Edits are serialized with the other loaded parts.
+    fn metadata(&mut self, uri: &str) -> Result<Xml> {
+        let name = self.existing(uri)?;
+        if let Some((xml, _)) = self.loaded.get(&name) { return Ok(xml.clone()); }
+        let xml = Xml::from_bytes_limited(&self.data(&name)?, MAX_METADATA as usize, 129)?;
+        check_metadata(&*xml.read()?, rels_source(&name).as_deref())?;
+        self.loaded.insert(name, (xml.clone(), 0));
+        Ok(xml)
     }
 
-    fn rels(&self, source: &str) -> Result<(Metadata, Vec<Relationship>)> {
+    fn rels(&mut self, source: &str) -> Result<Vec<Relationship>> {
         let uri = rels_uri(source)?;
-        let data = if self.existing(&uri).is_ok() { self.data(&uri)? } else { format!(r#"<Relationships xmlns="{REL_NS}"/>"#).into_bytes() };
-        let metadata = Metadata::read(&data, true)?;
-        let mut ids = HashSet::new();
-        let mut result = Vec::new();
-        for (node_id, record) in metadata.records() {
-            let id = required(record, "Id")?.to_string();
-            if !ids.insert(id.clone()) { return Err(invalid("Duplicate relationship Id within one source part")); }
-            let mode = record.attribute("", "TargetMode").unwrap_or("Internal");
-            if !["Internal", "External"].contains(&mode) { return Err(invalid("Invalid relationship TargetMode")); }
-            let target = required(record, "Target")?;
-            if mode == "Internal" { resolve_target(source, target)?; }
-            result.push(Relationship { node_id, id, kind: required(record, "Type")?.into(), target: target.into(), mode: mode.into() });
-        }
-        Ok((metadata, result))
+        if self.existing(&uri).is_err() { return Ok(Vec::new()); }
+        let xml = self.metadata(&uri)?;
+        let doc = xml.read()?;
+        Ok(records(&doc).map(|(node_id, record)| {
+            let get = |name| record.attribute("", name).unwrap().to_string();
+            Relationship { node_id, id: get("Id"), kind: get("Type"), target: get("Target"),
+                mode: record.attribute("", "TargetMode").unwrap_or("Internal").into() }
+        }).collect())
     }
 
     fn set_type(&mut self, uri: &str, content_type: &str) -> Result<()> {
         if !content_type.contains('/') || content_type.chars().any(|c| !xml_char(c) || c.is_control() || c.is_whitespace()) {
             return Err(invalid("Invalid content type"));
         }
-        let metadata = self.types()?;
-        let remove: Vec<_> = metadata.records()
-            .filter(|(_, r)| r.name.local == "Override" && r.attribute("", "PartName").is_some_and(|p| p.eq_ignore_ascii_case(uri))).map(|(i, _)| i).collect();
-        self.put(TYPES, metadata.write(&remove, Some(("Override", &[("PartName", uri), ("ContentType", content_type)])))?);
-        Ok(())
+        self.metadata(TYPES)?.edit(|doc| {
+            let old: Vec<_> = records(doc)
+                .filter(|(_, r)| r.name.local == "Override" && r.attribute("", "PartName").is_some_and(|p| p.eq_ignore_ascii_case(uri))).map(|(i, _)| i)
+                .collect();
+            for id in old { doc.remove(id)?; }
+            append_record(doc, "Override", &[("PartName", uri), ("ContentType", content_type)])
+        })
     }
 
     fn invalidate(&mut self, uri: &str) {
@@ -353,7 +353,7 @@ impl PackageData {
 
     pub fn load_xml(&mut self, uri: &str) -> Result<Xml> {
         let name = self.existing(uri)?;
-        if name == TYPES || rels_source(&name).is_some() { return Err(invalid("Use scoped content-type and relationship APIs for package metadata")); }
+        if is_metadata(&name) { return Err(invalid("Use scoped content-type and relationship APIs for package metadata")); }
         if let Some((xml, _)) = self.loaded.get(&name) { return Ok(xml.clone()); }
         let xml = Xml::new(&self.data(&name)?)?;
         xml.set_read_only(self.signed);
@@ -365,7 +365,9 @@ impl PackageData {
         for (uri, (xml, saved_revision)) in &mut self.loaded {
             let revision = xml.revision();
             if revision != *saved_revision {
-                self.changes.insert(uri.clone(), Some(xml.to_bytes()?));
+                let data = xml.to_bytes()?;
+                if is_metadata(uri) && data.len() as u64 > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
+                self.changes.insert(uri.clone(), Some(data));
                 *saved_revision = revision;
             }
         }
@@ -449,13 +451,14 @@ impl PackageData {
 
     pub fn part_names(&self) -> Vec<String> { self.names.values().filter(|n| self.changes.get(*n) != Some(&None)).cloned().collect() }
 
-    pub fn content_type(&self, uri: &str) -> Result<String> {
+    pub fn content_type(&mut self, uri: &str) -> Result<String> {
         let name = self.existing(uri)?;
         if name == TYPES { return Err(invalid("[Content_Types].xml is package metadata, not a typed OPC part")); }
-        let metadata = self.types()?;
+        let types = self.metadata(TYPES)?;
+        let doc = types.read()?;
         let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
         let mut default = None;
-        for (_, record) in metadata.records() {
+        for (_, record) in records(&doc) {
             if record.name.local == "Override" && required(record, "PartName")?.eq_ignore_ascii_case(&name) {
                 return Ok(required(record, "ContentType")?.into());
             }
@@ -504,59 +507,61 @@ impl PackageData {
         let name = self.existing(uri)?;
         self.ordinary(&name)?;
         if name == self.main { return Err(invalid("The DOCX main part cannot be removed")); }
-        let mut updates = Vec::new();
-        let types = self.types()?;
         let own_rels = rels_uri(&name)?;
-        let remove: Vec<_> = types.records().filter(|(_, r)| {
+        let types = self.metadata(TYPES)?;
+        let overrides = records(&*types.read()?).filter(|(_, r)| {
             r.name.local == "Override" && r.attribute("", "PartName").is_some_and(|p| p.eq_ignore_ascii_case(&name) || p.eq_ignore_ascii_case(&own_rels))
         }).map(|(i, _)| i).collect();
-        if !remove.is_empty() { updates.push((TYPES.to_string(), types.write(&remove, None)?)); }
+        let mut removals: Vec<(Xml, Vec<usize>)> = vec![(types, overrides)];
         for rel_uri in self.part_names() {
             let Some(source) = rels_source(&rel_uri) else { continue };
             if rel_uri.eq_ignore_ascii_case(&own_rels) { continue; }
-            let (metadata, rels) = self.rels(&source)?;
-            let remove: Vec<_> = rels.iter().filter(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&name)))
-                .map(|r| r.node_id).collect();
-            if !remove.is_empty() { updates.push((rel_uri.clone(), metadata.write(&remove, None)?)); }
+            let inbound = self.rels(&source)?.into_iter()
+                .filter(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&name))).map(|r| r.node_id)
+                .collect();
+            removals.push((self.metadata(&rel_uri)?, inbound));
         }
-        for (uri, data) in updates { self.put(&uri, data); }
+        for (xml, ids) in removals { xml.edit(|doc| ids.into_iter().try_for_each(|id| doc.remove(id)))?; }
         self.invalidate(&name);
         self.changes.insert(name, None);
-        if let Ok(uri) = self.existing(&own_rels) { self.changes.insert(uri, None); }
+        if let Ok(uri) = self.existing(&own_rels) {
+            self.invalidate(&uri);
+            self.changes.insert(uri, None);
+        }
         Ok(())
     }
 
-    pub fn relationships(&self, source_uri: &str) -> Result<Vec<Relationship>> {
-        if source_uri != "/" { self.existing(source_uri)?; }
-        Ok(self.rels(source_uri)?.1)
-    }
+    /// The part owning a set of relationships, or `/` for the package itself.
+    fn relationship_source(&self, uri: &str) -> Result<String> { if uri == "/" { Ok("/".into()) } else { self.existing(uri) } }
 
-    pub fn relationship_part(&self, source_uri: &str, relationship_id: &str) -> Result<Option<String>> {
-        let source = if source_uri == "/" { "/".into() } else { self.existing(source_uri)? };
+    pub fn relationships(&mut self, source_uri: &str) -> Result<Vec<Relationship>> { let source = self.relationship_source(source_uri)?; self.rels(&source) }
+
+    pub fn relationship_part(&mut self, source_uri: &str, relationship_id: &str) -> Result<Option<String>> {
+        let source = self.relationship_source(source_uri)?;
         let rel =
-            self.rels(&source)?.1.into_iter().find(|r| r.id == relationship_id).ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
+            self.rels(&source)?.into_iter().find(|r| r.id == relationship_id).ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
         if rel.mode == "External" { return Ok(None); }
         Ok(Some(self.relationship_target(&source, &rel.target)?))
     }
 
-    // Resolve an already-read internal relationship without reparsing its .rels file.
+    // Resolve an already-read internal relationship.
     pub fn relationship_target(&self, source_uri: &str, target: &str) -> Result<String> {
-        let source = if source_uri == "/" { "/".into() } else { self.existing(source_uri)? };
+        let source = self.relationship_source(source_uri)?;
         self.existing(&resolve_target(&source, target)?)
     }
 
-    pub fn relationship_id(&self, source_uri: &str, target_uri: &str) -> Result<String> {
-        let source = if source_uri == "/" { "/".into() } else { self.existing(source_uri)? };
+    pub fn relationship_id(&mut self, source_uri: &str, target_uri: &str) -> Result<String> {
+        let source = self.relationship_source(source_uri)?;
         let target = self.existing(target_uri)?;
-        let rel = self.rels(&source)?.1.into_iter()
-            .find(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&target)));
+        let rel =
+            self.rels(&source)?.into_iter().find(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&target)));
         rel.map(|r| r.id).ok_or_else(|| Error::Missing("No relationship to that part in this scope".into()))
     }
 
     pub fn add_relationship(
         &mut self, source_uri: &str, relationship_type: &str, target: &str, target_mode: &str, relationship_id: Option<&str>) -> Result<String> {
         self.editable()?;
-        let source = if source_uri == "/" { "/".into() } else { self.existing(source_uri)? };
+        let source = self.relationship_source(source_uri)?;
         if source != "/" { self.ordinary(&source)?; }
         if !["Internal", "External"].contains(&target_mode) { return Err(invalid("TargetMode must be Internal or External")); }
         if !relationship_type.contains(':') || relationship_type.chars().any(|c| c.is_whitespace() || !xml_char(c)) || target.is_empty()
@@ -566,29 +571,30 @@ impl PackageData {
             return Err(invalid("The DOCX already has its officeDocument relationship"));
         }
         if target_mode == "Internal" { self.existing(&resolve_target(&source, target)?)?; }
-        let (metadata, rels) = self.rels(&source)?;
-        let id = relationship_id.map(str::to_string).unwrap_or_else(|| (1..).map(|n| format!("rId{n}")).find(|id| rels.iter().all(|r| &r.id != id)).unwrap());
+        let rels = self.rels(&source)?;
+        let used: HashSet<_> = rels.iter().map(|r| r.id.as_str()).collect();
+        let id = relationship_id.map(str::to_string).unwrap_or_else(|| (1..).map(|n| format!("rId{n}")).find(|id| !used.contains(id.as_str())).unwrap());
         check_local(&id)?;
-        if rels.iter().any(|r| r.id == id) { return Err(invalid("Relationship Id already exists in this scope")); }
+        if used.contains(id.as_str()) { return Err(invalid("Relationship Id already exists in this scope")); }
         let uri = rels_uri(&source)?;
-        let data = metadata.write(&[], Some(("Relationship", &[("Id", &id), ("Type", relationship_type), ("Target", target), ("TargetMode", target_mode)])))?;
-        if self.existing(&uri).is_err() { self.set_type(&uri, REL_CT)?; }
-        self.put(&uri, data);
+        if self.existing(&uri).is_err() {
+            self.set_type(&uri, REL_CT)?;
+            self.put(&uri, format!(r#"<Relationships xmlns="{REL_NS}"/>"#).into_bytes());
+        }
+        let attributes = [("Id", id.as_str()), ("Type", relationship_type), ("Target", target), ("TargetMode", target_mode)];
+        self.metadata(&uri)?.edit(|doc| append_record(doc, "Relationship", &attributes))?;
         Ok(id)
     }
 
     pub fn remove_relationship(&mut self, source_uri: &str, relationship_id: &str) -> Result<()> {
         self.editable()?;
-        let source = if source_uri == "/" { "/".into() } else { self.existing(source_uri)? };
-        let (metadata, rels) = self.rels(&source)?;
+        let source = self.relationship_source(source_uri)?;
+        let rels = self.rels(&source)?;
         let rel = rels.iter().find(|r| r.id == relationship_id).ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
         if source == "/" && [OFFICE_REL, STRICT_REL].contains(&rel.kind.as_str()) {
             return Err(invalid("The main officeDocument relationship cannot be removed"));
         }
-        let uri = rels_uri(&source)?;
-        let data = metadata.write(&[rel.node_id], None)?;
-        self.put(&uri, data);
-        Ok(())
+        self.metadata(&rels_uri(&source)?)?.edit(|doc| doc.remove(rel.node_id))
     }
 
     pub fn set_custom_xml(&mut self, item_id: &str, data: &[u8], schema_uri: Option<&str>) -> Result<String> {
@@ -618,7 +624,7 @@ impl PackageData {
             .unwrap();
         let (item, props) = (format!("/customXml/item{n}.xml"), format!("/customXml/itemProps{n}.xml"));
         let element = |local: &str| Element { name: Name { uri: ds.into(), local: local.into(), prefix: "ds".into() }, attributes: Vec::new(),
-            namespaces: vec![("ds".into(), ds.into())] };
+            namespaces: vec![("ds".into(), ds.into())].into() };
         let mut properties = Document::from_element(element("datastoreItem"));
         properties.set_attribute(properties.root, ds, "itemID", &item_id, Some("ds"))?;
         if let Some(uri) = schema_uri {

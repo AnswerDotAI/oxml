@@ -14,8 +14,8 @@ Run `maturin develop` after Rust or embedded-descriptor changes to refresh the i
 
 **One native owner of document state, one implementation of document rules, and thin Python bindings.** The Rust core is usable directly without initializing Python:
 
-* `src/xml.rs` stores ordered XML nodes in a mutable arena. It parses with quick-xml's decoding reader and checks XML well-formedness. Standalone trees, package parts and OPC control XML all use this editor and serializer.
-* `src/package.rs` owns ZIP/OPC packages and their loaded XML trees. Cloned handles share native state; reads and saving see edits without Python caches or flushing. Replacement/removal invalidates native part and XML handles. It also manages content types, relationships and custom XML datastores.
+* `src/xml.rs` stores ordered XML nodes in a mutable arena. Elements that declare no namespaces share their parent's binding list. It parses with quick-xml's decoding reader and checks XML well-formedness. Standalone trees, package parts and OPC control XML all use this editor and serializer.
+* `src/package.rs` owns ZIP/OPC packages and their loaded XML trees. Cloned handles share native state; reads and saving see edits without Python caches or flushing. Replacement/removal invalidates native part and XML handles. Content types and relationship files are parsed once, edited in place and serialized with the other loaded parts. It also manages custom XML datastores.
 * `src/schema.rs` interprets imported SDK types, content models, lexical constraints, versions and semantic rules. It also resolves contextual types, checks typed properties and determines insertion positions.
 * `src/package_schema.rs` shares declared-part discovery and relationship traversal between validation, story enumeration and document operations.
 * `src/text.rs` provides story projections, Unicode ranges, run splitting and paragraph operations. Plain and tracked replacements share preparation and protection rules, with separate mutation algorithms.
@@ -25,7 +25,7 @@ Run `maturin develop` after Rust or embedded-descriptor changes to refresh the i
 * `src/importing.rs` transfers selected subtrees with per-import dependency and ID maps. `src/compare.rs` uses an internal Myers matcher over Unicode word tokens for paragraph text, maps token ranges to native character positions, and uses the same revision writer as explicit edits.
 * `src/error.rs` supplies native errors; `py/` contains the thin PyO3 `cdylib` bindings and converts native errors to Python exceptions at the boundary.
 
-The schema layer builds one immutable index for contextual child lookup, semantic-rule dispatch and namespace availability. Content models compile once, including versioned occurrences. Their bounded matcher uses contiguous position sets. Validation borrows live dependency trees and uses compatibility-aware traversal for reference and uniqueness checks. Reference-value sets and duplicate tracking belong to each validation call.
+The schema layer builds one immutable index for contextual child lookup, semantic-rule dispatch and namespace availability. Content models compile once, including versioned occurrences. The matcher tracks the child positions each particle can reach and visits each once per repeat, so its cost grows with the number of children. Validation borrows live dependency trees and uses compatibility-aware traversal for reference and uniqueness checks. Reference-value sets and duplicate tracking belong to each validation call.
 
 `python/oxml/` contains Python views, argument/result conversion and detached construction conveniences. `model.py` creates nominal classes and enums from compact native descriptors; Python does not load the full schema or implement its rules. `build.py` adds namespace lookup and parsed-element snapshots to fastcore's builder. The other modules delegate document operations to Rust. There is no parallel Python implementation or compatibility layer.
 
@@ -83,14 +83,14 @@ Path saves construct the output, write a temporary file beside the destination, 
 
 | Input/operation | Explicit limits or refusals |
 | --- | --- |
-| General XML | 32 MiB input/decoded/serialized bytes; depth 256; 1 million allocated nodes including tombstones; 1 MiB attribute; 64 MiB aggregate namespace contexts |
+| General XML | 32 MiB input/decoded/serialized bytes; depth 256; 1 million allocated nodes including tombstones; 1 MiB attribute; 64 MiB across distinct namespace contexts |
 | OPC control XML | 8 MiB raw/decoded bytes and bounded nesting, plus the generic XML checks |
 | ZIP | 512 MiB archive; 10,000 entries; 256 MiB per payload; 1 GiB total uncompressed |
 | Archive formats | Stored/Deflated only; no encryption, ZIP64, multidisk, prefixed executables, symlinks, overlapping entries or equivalent/unsafe part names |
 
 XML input is limited to XML 1.0 in UTF-8 or UTF-16. DTDs and custom entities are refused. Macro-enabled and template packages are refused.
 
-Malformed input and failed structural preconditions are rejected before mutation. Aggregate namespace-context and serialized-byte limits are checked during serialization. An accepted edit can therefore cause bytes/save to fail. The live tree remains available for correction.
+Malformed input and failed structural preconditions are rejected before mutation. Aggregate namespace-context, serialized-byte and OPC metadata limits are checked during serialization. An accepted edit can therefore cause bytes/save to fail. The live tree remains available for correction.
 
 Ordinary setters operate on the affected nodes. Namespace changes and structural operations can inspect affected descendants. The package writer constructs output in memory. Shared-document concurrent editing is unsupported. The limits above have not been established as sufficient by fuzzing or an adversarial security audit.
 
@@ -138,7 +138,7 @@ For custom lists, `doc.numbering.insert(entry)` copies a `w:abstractNum` or `w:n
 
 `doc.bookmarks.add(span, 'clause')` creates a bookmark with `.range` and `.remove()`. `doc.bookmarks.ref(name, text=None, switches='')` creates detached REF markup with a cached result, attachable with `paragraph(doc.bookmarks.ref('cap', '5.1', switches=r'\w \h'))`; the bookmark need not exist yet when `text` is given. `bookmark.ref(...)` is the same for an existing bookmark, defaulting `text` to its text. `field(instr, text, rpr=None)` builds any other simple field the same way, such as `SEQ` or `MERGEFIELD`, with a dirty flag so Word refreshes it. `bookmark_name(text)` turns any text into a Word-legal bookmark name. Bookmarks may enclose fields and other opaque content, since anchors have no width.
 
-`doc.hyperlinks.add(span, '#clause')` links existing formatted text to a bookmark. A URL instead creates an external link. Assigning `.target` retargets a link to another URL or `#bookmark`, releasing an unused relationship. `.remove()` unwraps the text and removes unused relationships in the owning part. Hyperlink text remains visible in the story but protected from range edits while wrapped. `doc.hyperlinks.link(target, *children, part_uri=None)` builds a detached hyperlink for content under construction, allocating one relationship per URL and part, and `doc.hyperlinks.external_id(url)` returns just that id.
+`doc.hyperlinks.add(span, '#clause')` links existing formatted text to a bookmark. A URL instead creates an external link. Assigning `.target` retargets a link to another URL or `#bookmark`, releasing an unused relationship. `.remove()` unwraps the text and removes unused relationships in the owning part. Hyperlink text remains visible in the story but protected from range edits while wrapped. `doc.hyperlinks.link(target, *children, part_uri=None)` builds a detached hyperlink for content under construction, allocating one relationship per URL and part.
 
 `part.add_image(data, width=None, height=None, description='', content_type=None)` stores the bytes as a media part beside the main document, relates it from `part`, and returns detached `w:drawing` markup for a run. PNG, JPEG and GIF headers supply the content type, pixel size and resolution; other formats need `content_type` and both extents. One extent keeps the aspect ratio. `wp:docPr` ids count up from the highest in the package's stories and stay unique for the package's lifetime, so detached drawings can be attached later in any order.
 
@@ -168,9 +168,9 @@ Paragraphs align by text within each container, descending into paired tables wh
 
 ## Validation scope
 
-Run `doc.validate()` after editing. It walks reachable relationships, checks declared package constraints and part roots, and validates each recognized XML part once with its dependency and relationship context. Issues and skipped regions identify their part URI. `scope.part_uris` lists the XML parts checked. Missing targets and malformed secondary XML are reported as errors. Unknown extension payloads remain opaque.
+Run `doc.validate()` after editing. It walks reachable relationships, checks declared package constraints and part roots, and validates each recognized XML part once with its dependency and relationship context. Issues and skipped regions identify their part URI. An issue about an element's children points at the first child that doesn't fit, and `actual` is its name. If a required child is missing, the issue points at the parent and `actual` is null. `scope.part_uris` lists the XML parts checked. Missing targets and malformed secondary XML are reported as errors. Unknown extension payloads remain opaque.
 
-Reports are plain dicts whose repr leads with the issue count and tallies gaps by family. They mark validation as incomplete. Gaps include some regex syntax and list facets, versioned enum values, decimal precision rounding, legacy date/time fragments, particle filtering and semantic-rule families. Inspect the reported gaps alongside errors when deciding whether a document meets your requirements.
+Reports are plain dicts whose repr leads with the issue count and tallies gaps by family. Gaps mark validation as incomplete. They include some regex syntax and list facets, versioned enum values, decimal precision rounding, legacy date/time fragments, particle filtering and semantic-rule families. Inspect the reported gaps alongside errors when deciding whether a document meets your requirements.
 
 Standalone `Tree.validate(dependencies=...)` accepts a mapping from part names to live `Tree` objects. Malformed dependency XML fails at tree construction. `Document.validate()` reports malformed parts explicitly.
 

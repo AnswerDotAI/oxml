@@ -205,8 +205,18 @@ def test_resource_limits_apply_to_inputs_and_structural_edits():
     deepest = elements(xml)[-1]
     with pytest.raises(ValueError, match='depth limit'): xml.insert_xml(deepest, 0, b'<too-deep/>')
     assert xml.bytes() == original and xml.revision == 0
-    xml.replace_node(xml.root, original)  # Fragment's internal wrapper does not consume the user's depth budget.
+    xml.replace_node(xml.root, original)  # A replacement can use the full depth limit.
     assert len(elements(xml)) == 256
+
+
+def test_inherited_namespaces_are_shared_and_new_contexts_are_limited():
+    declared = ''.join(f' xmlns:n{i}="urn:{"x" * 60}{i}"' for i in range(32))
+    xml = Xml(f'<r{declared}>{"<a/>" * 40_000}</r>'.encode())  # Counting the root's list once per child would pass 64 MiB.
+    xml.declare_namespace(xml.root, 'late', 'urn:late')
+    assert ['late', 'urn:late'] in json.loads(xml.node(elements(xml)[-1]))['namespaces']
+    assert xml.bytes().count(b'xmlns:') == 33
+    nested = ''.join(f'<a xmlns:n{i}="{"x" * 4000}{i}">' for i in range(250)) + '</a>' * 250
+    with pytest.raises(ValueError, match='namespace-context'): Xml(nested.encode())
 
 
 def test_structural_preflight_preserves_state_and_copy_into_descendant_is_bounded():

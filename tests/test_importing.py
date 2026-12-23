@@ -156,3 +156,15 @@ def test_bookmark_and_paragraph_ids_are_remapped_and_unsupported_import_is_read_
         import_content(revised_table, cell_paragraph, destination, body(destination))
     with pytest.raises(NotImplementedError, match='revision context'): import_content(source, plain, revised_table, cell)
     assert revised_table.bytes() == table_before and destination.bytes() == before
+
+
+def test_import_is_reproducible():
+    link = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink'
+    source = Document.new()
+    ids = [source.package.add_relationship('/word/document.xml', link, f'https://example.org/{i}', 'External') for i in range(6)]
+    body(source).insert_xml(0, ''.join(f'<w:p xmlns:w="{W[1:-1]}" xmlns:r="{R[1:-1]}"><w:hyperlink r:id="{i}"/></w:p>' for i in ids).encode())
+    def copied():
+        destination = Document.new()
+        import_content(source, list(source.main.xml.elements(w.Paragraph)), destination, body(destination))
+        return parts(destination)
+    assert copied() == copied() == copied()

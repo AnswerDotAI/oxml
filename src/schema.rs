@@ -86,13 +86,15 @@ fn schema_index() -> &'static SchemaIndex {
             let children = index.children.entry(id).or_default();
             for child in arr(&t["children"]).iter().map(s) { children.entry(expanded(qname(child))).and_modify(|v| *v = None).or_insert(Some(child)); }
             if !t["particle"].is_null() {
-                index.particles.insert(id, Particle::compile(&t["particle"]));
-                index.child_order.insert(id, child_order(&t["particle"]));
+                let particle = Particle::compile(&t["particle"]);
+                index.child_order.insert(id, particle.child_order());
+                index.particles.insert(id, particle);
             }
         }
         for (name, ids) in &index.root_candidates {
             let modelled: Vec<&'static str> = ids.iter().copied().filter(|id| index.child_order.contains_key(id)).collect();
-            index.roots.insert(*name, if ids.len() == 1 { Some(ids[0]) } else if modelled.len() == 1 { Some(modelled[0]) } else { None });
+            let choices = if modelled.len() == 1 { &modelled } else { ids };
+            index.roots.insert(*name, (choices.len() == 1).then(|| choices[0]));
         }
         for (i, rule) in arr(&schema()["semantics"]).iter().enumerate() { index.semantics.entry(expanded(s(&rule["Context"]))).or_default().push((i, rule)); }
         for definition in schema()["enums"].as_object().unwrap().values() { index.enums.insert(s(&definition["full_name"]), definition); }
@@ -186,38 +188,6 @@ pub fn count_elements(xml: &Xml, type_id: Option<&str>) -> Result<usize> {
     let mut count = 0;
     for id in doc.descendants(doc.root)? { if type_id.is_none() || document_type(&doc, id)? == type_id { count += 1; } }
     Ok(count)
-}
-
-fn particle_slots(p: &'static Value) -> (Vec<HashSet<QName>>, HashSet<QName>, bool) {
-    if let Some(name) = p["Name"].as_str() { return (vec![HashSet::from([expanded(qname(name))])], HashSet::new(), false); }
-    let mut slots = Vec::new();
-    let mut ambiguous = HashSet::new();
-    let mut unknown = false;
-    let unordered = matches!(s(&p["Kind"]), "Choice" | "All");
-    for item in arr(&p["Items"]) {
-        let (groups, names, wildcard) = particle_slots(item);
-        ambiguous.extend(names);
-        unknown |= wildcard;
-        if unordered && groups.len() > 1 { ambiguous.extend(groups.iter().flatten().copied()); }
-        slots.extend(groups);
-    }
-    let names: HashSet<_> = slots.iter().flatten().copied().collect();
-    if unordered { slots = vec![names.clone()]; }
-    else if !matches!(s(&p["Kind"]), "Sequence" | "Group") { unknown = true; }
-    if slots.len() > 1 && arr(&p["Occurs"]).iter().any(|o| o["Max"].as_u64().is_none_or(|max| max == 0 || max > 1)) {
-        ambiguous.extend(&names);
-        slots = vec![names];
-    }
-    (slots, ambiguous, unknown)
-}
-
-fn child_order(p: &'static Value) -> HashMap<QName, usize> {
-    let (slots, mut ambiguous, unknown) = particle_slots(p);
-    let mut order = HashMap::new();
-    if unknown { return order; }
-    for (rank, names) in slots.into_iter().enumerate() { for name in names { if order.insert(name, rank).is_some() { ambiguous.insert(name); } } }
-    order.retain(|name, _| !ambiguous.contains(name));
-    order
 }
 
 fn qualified(uri: &str, local: &str) -> String { let prefix = prefix_of(uri); if prefix.is_empty() { local.into() } else { format!("{prefix}:{local}") } }
@@ -572,12 +542,6 @@ enum Term { Element(&'static str), Sequence(Vec<Particle>), Choice(Vec<Particle>
 
 struct Particle { occurs: [Option<(usize, usize)>; 7], require_filter: bool, term: Term }
 
-fn positions(mut values: Vec<usize>) -> Vec<usize> {
-    values.sort_unstable();
-    values.dedup();
-    values
-}
-
 impl Particle {
     fn compile(p: &'static Value) -> Self {
         let items = || arr(&p["Items"]).iter().map(Self::compile).collect();
@@ -590,67 +554,108 @@ impl Particle {
         Self { occurs: std::array::from_fn(|i| particle_occurs(p, VERSIONS[i])), require_filter: p["RequireFilter"].as_bool().unwrap_or(false), term }
     }
 
+    /// Child names grouped by the slots they fill in order, names whose slot is ambiguous, and whether other children can appear.
+    fn slots(&self) -> (Vec<HashSet<QName>>, HashSet<QName>, bool) {
+        let (items, unordered) = match &self.term {
+            Term::Element(name) => return (vec![HashSet::from([expanded(qname(name))])], HashSet::new(), false), Term::Sequence(items) => (items, false),
+            Term::Choice(items) | Term::All(items) => (items, true), Term::Any(_) | Term::Unsupported(_) => return (Vec::new(), HashSet::new(), true)
+        };
+        let mut slots = Vec::new();
+        let mut ambiguous = HashSet::new();
+        let mut unknown = false;
+        for item in items {
+            let (groups, names, wildcard) = item.slots();
+            ambiguous.extend(names);
+            unknown |= wildcard;
+            if unordered && groups.len() > 1 { ambiguous.extend(groups.iter().flatten().copied()); }
+            slots.extend(groups);
+        }
+        let names: HashSet<_> = slots.iter().flatten().copied().collect();
+        if unordered { slots = vec![names.clone()]; }
+        if slots.len() > 1 && self.occurs.iter().flatten().any(|&(_, max)| max != 1) {
+            ambiguous.extend(&names);
+            slots = vec![names];
+        }
+        (slots, ambiguous, unknown)
+    }
+
+    fn child_order(&self) -> HashMap<QName, usize> {
+        let (slots, mut ambiguous, unknown) = self.slots();
+        let mut order = HashMap::new();
+        if unknown { return order; }
+        for (rank, names) in slots.into_iter().enumerate() { for name in names { if order.insert(name, rank).is_some() { ambiguous.insert(name); } } }
+        order.retain(|name, _| !ambiguous.contains(name));
+        order
+    }
+
     fn has_any(&self) -> bool {
         match &self.term { Term::Any(_) => true, Term::Sequence(items) | Term::Choice(items) | Term::All(items) => items.iter().any(Self::has_any), _ => false }
     }
+}
 
-    // Same bounded matcher, over immutable compiled descriptors and contiguous position sets.
-    fn matches(&self, children: &[(&str, &str)], start: usize, parent_uri: &str, target: usize, gaps: &mut BTreeSet<String>, budget: &mut usize) -> Vec<usize> {
-        if *budget == 0 { gaps.insert("particle:budget".into()); return Vec::new(); }
-        *budget -= 1;
-        let Some((min, max)) = self.occurs[target] else { return vec![start]; };
-        if self.require_filter { gaps.insert("particle:RequireFilter".into()); }
-        let max = if max == 0 { children.len() + 1 } else { max.min(children.len() + min + 1) };
-        let mut results = Vec::new();
-        let mut current = vec![start];
-        if min == 0 { results.push(start); }
-        for count in 1..=max {
-            let mut next = Vec::new();
-            for &pos in &current {
-                match &self.term {
-                    Term::Element(name) => { if children.get(pos).is_some_and(|(id, _)| id == name) { next.push(pos + 1); } }
-                    Term::Sequence(items) => {
-                        let mut matched = vec![pos];
-                        for item in items {
-                            matched = positions(matched.iter().flat_map(|i| item.matches(children, *i, parent_uri, target, gaps, budget)).collect());
-                        }
-                        next.extend(matched);
-                    }
-                    Term::Choice(items) => { for item in items { next.extend(item.matches(children, pos, parent_uri, target, gaps, budget)); } }
-                    Term::Any(namespace) => {
-                        if let Some((_, uri)) = children.get(pos) {
-                            let matches = match *namespace {
-                                "" | "##any" => true, "##local" => uri.is_empty(), "##other" => uri.is_empty() || *uri != parent_uri,
-                                "##targetNamespace" => *uri == parent_uri, other => { gaps.insert(format!("particle:namespace:{other}")); false }
-                            };
-                            if matches { next.push(pos + 1); }
-                        }
-                    }
-                    Term::All(items) => {
-                        let mut members = HashMap::new();
-                        for item in items {
-                            let Some((min, max)) = item.occurs[target] else { continue; };
-                            if let Term::Element(name) = item.term { if min <= 1 && max == 1 { members.insert(name, min); continue; } }
-                            gaps.insert("particle:all-member".into());
-                        }
-                        let mut seen = HashSet::new();
-                        if members.values().all(|min| *min == 0) { next.push(pos); }
-                        for (offset, (id, _)) in children[pos..].iter().enumerate() {
-                            if *budget == 0 { gaps.insert("particle:budget".into()); break; }
-                            *budget -= 1;
-                            if !members.contains_key(id) || !seen.insert(*id) { break; }
-                            if members.iter().all(|(name, min)| *min == 0 || seen.contains(name)) { next.push(pos + offset + 1); }
-                        }
-                    }
-                    Term::Unsupported(kind) => { gaps.insert(format!("particle:{kind}")); }
-                }
-            }
-            let next = positions(next);
-            if count >= min { results.extend(&next); }
-            if next == current || next.is_empty() { break; }
-            current = next;
+/// Positions between `children`, from 0 before the first to `children.len()` after the last.
+type Positions = BTreeSet<usize>;
+
+/// `furthest` is the last position any path reached, so the child there is the first that doesn't fit.
+struct Matcher<'a> { children: &'a [(&'a str, &'a str)], parent_uri: &'a str, target: usize, gaps: BTreeSet<String>, furthest: usize }
+
+impl Matcher<'_> {
+    /// Every position where `particle` can finish when it begins at one of `starts`. Repeats continue only from newly reached positions, so each is visited once.
+    fn ends(&mut self, particle: &Particle, starts: &Positions) -> Positions {
+        let Some((min, max)) = particle.occurs[self.target] else { return starts.clone(); };
+        if starts.is_empty() { return Positions::new(); }
+        if particle.require_filter { self.gaps.insert("particle:RequireFilter".into()); }
+        let mut reached = starts.clone();
+        for _ in 0..min { reached = self.once(&particle.term, &reached); }
+        let mut latest = reached.clone();
+        let mut count = min;
+        while !latest.is_empty() && (max == 0 || count < max) {
+            latest = &self.once(&particle.term, &latest) - &reached;
+            reached.extend(&latest);
+            count += 1;
         }
-        positions(results)
+        reached
+    }
+
+    fn once(&mut self, term: &Term, starts: &Positions) -> Positions {
+        let ends = match term {
+            Term::Element(name) => starts.iter().filter(|&&at| self.children.get(at).is_some_and(|(id, _)| id == name)).map(|at| at + 1).collect(),
+            Term::Sequence(items) => items.iter().fold(starts.clone(), |at, item| self.ends(item, &at)),
+            Term::Choice(items) => items.iter().flat_map(|item| self.ends(item, starts)).collect(),
+            Term::Any(namespace) => {
+                let mut ends = Positions::new();
+                for &at in starts {
+                    let Some((_, uri)) = self.children.get(at) else { continue };
+                    let matches = match *namespace {
+                        "" | "##any" => true, "##local" => uri.is_empty(), "##other" => uri.is_empty() || *uri != self.parent_uri,
+                        "##targetNamespace" => *uri == self.parent_uri, other => { self.gaps.insert(format!("particle:namespace:{other}")); false }
+                    };
+                    if matches { ends.insert(at + 1); }
+                }
+                ends
+            }
+            Term::All(items) => {
+                let mut members = HashMap::new();
+                for item in items {
+                    let Some((min, max)) = item.occurs[self.target] else { continue; };
+                    if let Term::Element(name) = item.term { if min <= 1 && max == 1 { members.insert(name, min); continue; } }
+                    self.gaps.insert("particle:all-member".into());
+                }
+                let mut ends = Positions::new();
+                for &at in starts {
+                    let mut seen = HashSet::new();
+                    if members.values().all(|min| *min == 0) { ends.insert(at); }
+                    for (offset, (id, _)) in self.children[at..].iter().enumerate() {
+                        if !members.contains_key(id) || !seen.insert(*id) { break; }
+                        if members.iter().all(|(name, min)| *min == 0 || seen.contains(name)) { ends.insert(at + offset + 1); }
+                    }
+                }
+                ends
+            }
+            Term::Unsupported(kind) => { self.gaps.insert(format!("particle:{kind}")); Positions::new() }
+        };
+        self.furthest = self.furthest.max(ends.last().copied().unwrap_or(0));
+        ends
     }
 }
 
@@ -885,17 +890,21 @@ pub fn analyze_document(
                 }
             }
         }
+        let name = |i: usize| children.get(i).map(|&c| &doc.node(c).unwrap().element().unwrap().name).map(|n| json!([n.uri, n.local]));
         if let Some(p) = schema_index().particles.get(id) {
-            let mut local = BTreeSet::new();
-            let mut budget = 100_000;
             let matching_children: Vec<_> = children.iter().zip(&child_types)
                 .map(|(c, t)| (t.as_deref().unwrap_or(""), doc.node(*c).unwrap().element().unwrap().name.uri.as_str())).collect();
-            let accepted = p.matches(&matching_children, 0, &e.name.uri, rank(target).unwrap() as usize, &mut local, &mut budget).contains(&children.len());
-            if !accepted && local.is_empty() { issues.push(issue("child-particle", "schema", index, t["particle"].clone(), json!(child_types), &t["source"])); }
-            gaps.extend(local);
+            let mut matcher =
+                Matcher { children: &matching_children, parent_uri: &e.name.uri, target: rank(target).unwrap() as usize, gaps: BTreeSet::new(), furthest: 0 };
+            let accepted = matcher.ends(p, &Positions::from([0])).contains(&children.len());
+            if !accepted && matcher.gaps.is_empty() {
+                let at = matcher.furthest;
+                issues.push(issue("child-particle", "schema", *children.get(at).unwrap_or(&index), t["particle"].clone(), name(at), &t["source"]));
+            }
+            gaps.extend(matcher.gaps);
         } else if !children.is_empty() {
             if t["is_leaf"].as_bool().unwrap_or(false) && t["unresolved_base"].is_null() {
-                issues.push(issue("leaf-child", "schema", index, "no element children", json!(children), &t["source"]));
+                issues.push(issue("leaf-child", "schema", children[0], "no element children", name(0), &t["source"]));
             } else { gaps.insert(format!("missing-content-model:{id}")); }
         }
         let text: String = n.children.iter().filter_map(|id| match &doc.node(*id).unwrap().kind { NodeKind::Text(t) => Some(t.as_str()), _ => None }).collect();

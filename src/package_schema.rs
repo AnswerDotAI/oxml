@@ -74,7 +74,7 @@ impl RelatedPart {
 }
 struct Entry { uri: String, name: Option<&'static str>, relationships: Vec<RelatedPart>, errors: Vec<Value> }
 
-fn related_parts(package: &PackageData) -> Result<Vec<Entry>> {
+fn related_parts(package: &mut PackageData) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
     let mut pending = VecDeque::from([("/".to_string(), Some("WordprocessingDocument"))]);
@@ -303,7 +303,7 @@ fn create_declared(package: &mut PackageData, main: &str, info: &Value, expected
     }
     let prefix = prefix_of(expected.0);
     let root = Element { name: Name { uri: expected.0.into(), local: expected.1.into(), prefix: prefix.into() }, attributes: Vec::new(),
-        namespaces: vec![(prefix.into(), expected.0.into())] };
+        namespaces: vec![(prefix.into(), expected.0.into())].into() };
     package.add_part(&uri, s(&info["ContentType"]), &Document::from_element(root).serialize()?)?;
     package.add_relationship(main, s(&info["RelationshipType"]), &uri, "Internal", None)?;
     Ok(uri)

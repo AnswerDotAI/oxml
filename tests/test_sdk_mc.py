@@ -12,16 +12,15 @@ def paragraph(content, attrs=''):
 
 
 # McValidationTest.cs: AcbContentValidationTest2007 / AcbContentValidationTest2010.
-@pytest.mark.parametrize('target, branch', [('Office2007', 'pict'), ('Office2010', 'drawing')])
-def test_sdk_content_error_is_in_selected_branch(target, branch):
+@pytest.mark.parametrize('target, child', [('Office2007', 'textbox'), ('Office2010', 'rect')])
+def test_sdk_content_error_is_in_selected_branch(target, child):
     tree = paragraph('<w:r><mc:AlternateContent>'
                      '<mc:Choice Requires="w14"><w:drawing><v:rect/></w:drawing></mc:Choice>'
                      '<mc:Fallback><w:pict><v:textbox/></w:pict></mc:Fallback></mc:AlternateContent></w:r>',
                      'mc:Ignorable="w14" w:rsidR="00A35C47" w14:paraId="017B6C57" w14:editId="32F17AD3"')
     original = tree.bytes()
-    expected = next(e.node_id for e in tree.elements() if e.raw['qname'] == (W, branch))
     errors = tree.validate(target)['issues']
-    assert len(errors) == 1 and errors[0]['node'] == expected
+    assert [e['actual'] for e in errors] == [['urn:schemas-microsoft-com:vml', child]]
     assert tree.bytes() == original
 
 
@@ -87,11 +86,11 @@ def test_unknown_attribute_requires_ignorable():
 def test_ignorable_is_inherited_by_namespace_not_prefix(binding):
     tree = paragraph(f'<x:span {binding}><w:r w:rsidR="bad"/></x:span>', 'mc:Ignorable="x"')
     errors = tree.validate()['issues']
-    if binding: assert any(e['node'] == tree.root.node_id for e in errors)
+    if binding: assert any(e['node'] == tree.root.children[0].node_id for e in errors)
     else:
         assert not errors
         tree.root.remove_attribute(MC, 'Ignorable')
-        assert any(e['node'] == tree.root.node_id for e in tree.validate()['issues'])
+        assert any(e['node'] == tree.root.children[0].node_id for e in tree.validate()['issues'])
 
 
 # MarkupCompatibilityTest.cs: ProcessContent_Ignored_UnknownElement_O12Mode and its wildcard variant.

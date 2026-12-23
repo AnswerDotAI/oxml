@@ -7,6 +7,10 @@ use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 const PARTS: [&str; 4] = ["WordprocessingCommentsPart", "WordprocessingCommentsExPart", "WordprocessingCommentsIdsPart", "WordCommentsExtensiblePart"];
+const COMMENTS: usize = 0;
+const EXTENDED: usize = 1;
+const IDS: usize = 2;
+const EXTENSIBLE: usize = 3;
 fn invalid(message: &str) -> Error { Error::Invalid(message.into()) }
 fn ns(prefix: &str) -> &'static str { schema()["namespaces"][prefix].as_str().unwrap() }
 fn attr<'a>(doc: &'a Document, id: usize, uri: &str, local: &str) -> Option<&'a str> { doc.node(id).ok()?.element()?.attribute(uri, local) }
@@ -23,7 +27,7 @@ fn next_id(values: impl IntoIterator<Item = String>, hex: bool) -> Result<String
 fn element(prefix: &str, local: &str, attributes: &[(&str, &str)]) -> Result<Document> {
     let uri = ns(prefix);
     let mut doc = Document::from_element(Element { name: Name { uri: uri.into(), local: local.into(), prefix: prefix.into() }, attributes: Vec::new(),
-        namespaces: vec![("".into(), "".into()), ("xml".into(), text::XML.into()), (prefix.into(), uri.into())] });
+        namespaces: vec![("".into(), "".into()), ("xml".into(), text::XML.into()), (prefix.into(), uri.into())].into() });
     for &(local, value) in attributes { doc.set_attribute(doc.root, uri, local, value, Some(prefix))?; }
     Ok(doc)
 }
@@ -43,6 +47,24 @@ fn paragraph_id(doc: &mut Document, id: usize, value: &str) -> Result<()> {
     }
     Ok(())
 }
+/// A comment element whose last paragraph carries `para_id`.
+fn comment_body(attributes: &[(&str, &str)], text: &str, para_id: Option<&str>) -> Result<Document> {
+    let mut body = element("w", "comment", attributes)?;
+    let mut paragraph = body.root;
+    for (i, line) in text.split('\n').enumerate() {
+        paragraph = body.add(Some(body.root), NodeKind::Element(text::word_element("p")))?;
+        if i == 0 {
+            let run = body.add(Some(paragraph), NodeKind::Element(text::word_element("r")))?;
+            body.add(Some(run), NodeKind::Element(text::word_element("annotationRef")))?;
+        }
+        let run = text::run_text(&body, None, line)?;
+        body.import(&run, run.root, Some(paragraph))?;
+    }
+    if let Some(id) = para_id { paragraph_id(&mut body, paragraph, id)?; }
+    Ok(body)
+}
+/// How replies refer to a comment: the ID of its last paragraph, newly `assigned` if the paragraph has none yet.
+struct Linkage { paragraph: usize, para_id: String, assigned: bool }
 struct Roots([Option<Xml>; 4]);
 impl Roots {
     fn load(package: &mut PackageData) -> Result<Self> {
@@ -113,7 +135,7 @@ impl Comments {
     fn create(&self, text: &str, author: &str, initials: &str, date: Option<&str>, parent: Option<&Comment>) -> Result<Comment> {
         let stamp = timestamp(date)?;
         let mut roots = self.roots()?;
-        if roots.0[3].is_some() && roots.0[2].is_none() { return Err(invalid("commentsExtensible is missing its commentsIds linkage")); }
+        if roots.0[EXTENSIBLE].is_some() && roots.0[IDS].is_none() { return Err(invalid("commentsExtensible is missing its commentsIds linkage")); }
         let comments = self.items()?;
         let mut ids = comments.iter().map(|c| c.id().map(|id| id.to_string())).collect::<Result<Vec<_>>>()?;
         {
@@ -126,62 +148,28 @@ impl Comments {
             }
         }
         let ident = next_id(ids, false)?;
-        let mut values = roots.para_ids()?;
-        let mut parent_paragraph = None;
-        let mut parent_id = None;
-        if let Some(parent) = parent {
-            let paragraph = parent.paragraph()?;
-            parent_paragraph = Some(paragraph);
-            let existing = parent.xml.attribute(paragraph, W14, "paraId")?;
-            parent_id = Some(if let Some(value) = existing { value } else {
-                if roots.0[2].is_some() { return Err(invalid("Parent comment has incomplete paragraph/durable-ID linkage")); }
-                let value = next_id(values.clone(), true)?;
-                values.push(value.clone());
-                value
-            });
-            if roots.0[2].is_some() {
-                let record = roots.record(2, "w16cid", "paraId", parent_id.as_deref())?.ok_or_else(|| invalid("Parent comment has no durable-ID mapping"))?;
-                let durable = roots.0[2].as_ref().unwrap().attribute(record, ns("w16cid"), "durableId")?;
-                if roots.0[3].is_some() && roots.record(3, "w16cex", "durableId", durable.as_deref())?.is_none() {
-                    return Err(invalid("Parent comment has no extensible metadata record"));
-                }
-            }
-        }
-        let modern = parent.is_some() || roots.0[1..].iter().any(Option::is_some);
-        let para_id = if modern { Some(next_id(values, true)?) } else { None };
-        let mut body = element("w", "comment", &[("id", &ident), ("author", author), ("initials", initials), ("date", &stamp)])?;
-        let lines = text.split('\n').collect::<Vec<_>>();
-        for (i, line) in lines.iter().enumerate() {
-            let paragraph = body.add(Some(body.root), NodeKind::Element(text::word_element("p")))?;
-            if i == 0 {
-                let run = body.add(Some(paragraph), NodeKind::Element(text::word_element("r")))?;
-                body.add(Some(run), NodeKind::Element(text::word_element("annotationRef")))?;
-            }
-            let run = text::run_text(&body, None, line)?;
-            body.import(&run, run.root, Some(paragraph))?;
-            if i + 1 == lines.len() { if let Some(value) = &para_id { paragraph_id(&mut body, paragraph, value)?; } }
-        }
-        let durable = if roots.0[2].is_some() { Some(next_id(roots.values(&[ns("w16cid"), ns("w16cex")], &["durableId"])?, true)?) } else { None };
+        let mut used = roots.para_ids()?;
+        let parent = parent.map(|comment| comment.linkage(&roots, &mut used).map(|link| (comment, link))).transpose()?;
+        let modern = parent.is_some() || roots.0[EXTENDED..].iter().any(Option::is_some);
+        let para_id = if modern { Some(next_id(used, true)?) } else { None };
+        let body = comment_body(&[("id", &ident), ("author", author), ("initials", initials), ("date", &stamp)], text, para_id.as_deref())?;
+        let durable = if roots.0[IDS].is_some() { Some(next_id(roots.values(&[ns("w16cid"), ns("w16cex")], &["durableId"])?, true)?) } else { None };
         // Validate caller strings and linkages in detached native structures before changing parts.
-        let extended = if parent.is_some() || roots.0[1].is_some() {
+        let extended = if parent.is_some() || roots.0[EXTENDED].is_some() {
             let mut record = element("w15", "commentEx", &[("paraId", para_id.as_deref().unwrap())])?;
-            if let Some(value) = &parent_id { record.set_attribute(record.root, ns("w15"), "paraIdParent", value, Some("w15"))?; }
+            if let Some((_, link)) = &parent { record.set_attribute(record.root, ns("w15"), "paraIdParent", &link.para_id, Some("w15"))?; }
             Some(record)
         } else { None };
         let mapping = durable.as_ref().map(|d| element("w16cid", "commentId", &[("paraId", para_id.as_deref().unwrap()), ("durableId", d)])).transpose()?;
-        let extensible = if roots.0[3].is_some() {
+        let extensible = if roots.0[EXTENSIBLE].is_some() {
             Some(element("w16cex", "commentExtensible", &[("durableId", durable.as_deref().unwrap()), ("dateUtc", &stamp)])?)
         } else { None };
-        if let (Some(parent), Some(paragraph)) = (parent, parent_paragraph) {
-            if parent.xml.attribute(paragraph, W14, "paraId")?.is_none() {
-                parent.xml.edit(|doc| paragraph_id(doc, paragraph, parent_id.as_deref().unwrap()))?;
-            }
-        }
-        let root = roots.ensure(&mut *self.package.lock()?, 0)?;
+        if let Some((comment, link)) = parent.filter(|(_, link)| link.assigned) { comment.xml.edit(|doc| paragraph_id(doc, link.paragraph, &link.para_id))?; }
+        let root = roots.ensure(&mut *self.package.lock()?, COMMENTS)?;
         let id = append(&root, &body)?;
-        if let Some(record) = extended { append(&roots.ensure(&mut *self.package.lock()?, 1)?, &record)?; }
-        if let Some(record) = mapping { append(roots.0[2].as_ref().unwrap(), &record)?; }
-        if let Some(record) = extensible { append(roots.0[3].as_ref().unwrap(), &record)?; }
+        if let Some(record) = extended { append(&roots.ensure(&mut *self.package.lock()?, EXTENDED)?, &record)?; }
+        if let Some(record) = mapping { append(roots.0[IDS].as_ref().unwrap(), &record)?; }
+        if let Some(record) = extensible { append(roots.0[EXTENSIBLE].as_ref().unwrap(), &record)?; }
         Ok(Comment { comments: self.clone(), xml: root, element: id })
     }
 }
@@ -191,7 +179,7 @@ impl Comments {
     pub fn new(package: Package) -> Self { Self { package } }
     pub fn items(&self) -> Result<Vec<Comment>> {
         let mut package = self.package.lock()?;
-        let Some(uri) = declared_uri(&mut package, PARTS[0], false)? else { return Ok(Vec::new()) };
+        let Some(uri) = declared_uri(&mut package, PARTS[COMMENTS], false)? else { return Ok(Vec::new()) };
         let xml = package.load_xml(&uri)?;
         let elements = {
             let doc = xml.read()?;
@@ -258,10 +246,30 @@ impl Comment {
         }
         Ok(paragraph)
     }
+    /// Check that every modern part present links this comment, choosing an ID outside `used` when it needs one.
+    fn linkage(&self, roots: &Roots, used: &mut Vec<String>) -> Result<Linkage> {
+        let paragraph = self.paragraph()?;
+        let existing = self.xml.attribute(paragraph, W14, "paraId")?;
+        let assigned = existing.is_none();
+        let para_id = if let Some(id) = existing { id } else {
+            if roots.0[IDS].is_some() { return Err(invalid("Parent comment has incomplete paragraph/durable-ID linkage")); }
+            let id = next_id(used.clone(), true)?;
+            used.push(id.clone());
+            id
+        };
+        if let Some(ids) = &roots.0[IDS] {
+            let record = roots.record(IDS, "w16cid", "paraId", Some(&para_id))?.ok_or_else(|| invalid("Parent comment has no durable-ID mapping"))?;
+            let durable = ids.attribute(record, ns("w16cid"), "durableId")?;
+            if roots.0[EXTENSIBLE].is_some() && roots.record(EXTENSIBLE, "w16cex", "durableId", durable.as_deref())?.is_none() {
+                return Err(invalid("Parent comment has no extensible metadata record"));
+            }
+        }
+        Ok(Linkage { paragraph, para_id, assigned })
+    }
     fn extended(&self, roots: &Roots) -> Result<Option<usize>> {
-        if roots.0[1].is_none() { return Ok(None); }
+        if roots.0[EXTENDED].is_none() { return Ok(None); }
         let key = self.xml.attribute(self.paragraph()?, W14, "paraId")?;
-        roots.record(1, "w15", "paraId", key.as_deref())
+        roots.record(EXTENDED, "w15", "paraId", key.as_deref())
     }
 }
 #[pymethods]
@@ -287,7 +295,7 @@ impl Comment {
     pub fn parent(&self) -> Result<Option<Comment>> {
         let roots = self.comments.roots()?;
         let Some(record) = self.extended(&roots)? else { return Ok(None) };
-        let Some(key) = roots.0[1].as_ref().unwrap().attribute(record, ns("w15"), "paraIdParent")? else { return Ok(None) };
+        let Some(key) = roots.0[EXTENDED].as_ref().unwrap().attribute(record, ns("w15"), "paraIdParent")? else { return Ok(None) };
         let mut found = None;
         for comment in self.comments.items()? {
             let matches = { let doc = comment.xml.read()?; para_key(&doc, comment.element).eq_ignore_ascii_case(&key) };
@@ -306,7 +314,7 @@ impl Comment {
             para_key(&doc, self.element)
         };
         let roots = self.comments.roots()?;
-        let Some(xml) = &roots.0[1] else { return Ok(Vec::new()) };
+        let Some(xml) = &roots.0[EXTENDED] else { return Ok(Vec::new()) };
         if key.is_empty() { return Ok(Vec::new()); }
         let children = {
             let doc = xml.read()?;
@@ -324,27 +332,27 @@ impl Comment {
     pub fn resolved(&self) -> Result<bool> {
         let roots = self.comments.roots()?;
         let Some(record) = self.extended(&roots)? else { return Ok(false) };
-        Ok(matches!(roots.0[1].as_ref().unwrap().attribute(record, ns("w15"), "done")?.as_deref(), Some("1" | "true" | "on")))
+        Ok(matches!(roots.0[EXTENDED].as_ref().unwrap().attribute(record, ns("w15"), "done")?.as_deref(), Some("1" | "true" | "on")))
     }
     #[pyo3(signature=(value=true))]
     pub fn resolve(&self, value: bool) -> Result<()> {
         let mut roots = self.comments.roots()?;
         let existing = self.extended(&roots)?;
         let resolved = if let Some(id) = existing {
-            matches!(roots.0[1].as_ref().unwrap().attribute(id, ns("w15"), "done")?.as_deref(), Some("1" | "true" | "on"))
+            matches!(roots.0[EXTENDED].as_ref().unwrap().attribute(id, ns("w15"), "done")?.as_deref(), Some("1" | "true" | "on"))
         } else { false };
         if value == resolved { return Ok(()); }
         let record = if let Some(record) = existing { record } else {
             let paragraph = self.paragraph()?;
             let id = if let Some(id) = self.xml.attribute(paragraph, W14, "paraId")? { id } else {
-                if roots.0[2].is_some() { return Err(invalid("Comment has incomplete paragraph/durable-ID linkage")); }
+                if roots.0[IDS].is_some() { return Err(invalid("Comment has incomplete paragraph/durable-ID linkage")); }
                 let id = next_id(roots.para_ids()?, true)?;
                 self.xml.edit(|doc| paragraph_id(doc, paragraph, &id))?;
                 id
             };
-            append(&roots.ensure(&mut *self.comments.package.lock()?, 1)?, &element("w15", "commentEx", &[("paraId", &id)])?)?
+            append(&roots.ensure(&mut *self.comments.package.lock()?, EXTENDED)?, &element("w15", "commentEx", &[("paraId", &id)])?)?
         };
-        roots.0[1].as_ref().unwrap().edit(|doc| {
+        roots.0[EXTENDED].as_ref().unwrap().edit(|doc| {
             doc.set_attribute_ns(record, ns("w15"), "done", if value { "1" } else { "0" }, "w15")?;
             Ok(())
         })
@@ -373,7 +381,7 @@ impl Comment {
             if !key.is_empty() && by_para.insert(key, comment).is_some() { return Err(invalid("Ambiguous comment paragraph ID")); }
         }
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        if let Some(xml) = &roots.0[1] {
+        if let Some(xml) = &roots.0[EXTENDED] {
             let doc = xml.read()?;
             for &id in &doc.node(doc.root)?.children {
                 let Some(e) = doc.node(id)?.element() else { continue };
@@ -395,13 +403,13 @@ impl Comment {
             for child in children.get(&key).into_iter().flatten() {
                 selected.push(by_para.get(child).ok_or_else(|| invalid("Reply metadata has no comment body"))?.clone());
             }
-            let extended = roots.record(1, "w15", "paraId", Some(&key))?;
-            let mapping = roots.record(2, "w16cid", "paraId", Some(&key))?;
-            if roots.0[2].is_some() && mapping.is_none() { return Err(invalid("Comment has no durable-ID mapping")); }
-            let durable = if let Some(mapping) = mapping { roots.0[2].as_ref().unwrap().attribute(mapping, ns("w16cid"), "durableId")? } else { None };
-            if let Some(durable) = &durable { roots.record(2, "w16cid", "durableId", Some(durable))?; }
-            let extensible = roots.record(3, "w16cex", "durableId", durable.as_deref())?;
-            if roots.0[3].is_some() && extensible.is_none() { return Err(invalid("Comment has no extensible metadata record")); }
+            let extended = roots.record(EXTENDED, "w15", "paraId", Some(&key))?;
+            let mapping = roots.record(IDS, "w16cid", "paraId", Some(&key))?;
+            if roots.0[IDS].is_some() && mapping.is_none() { return Err(invalid("Comment has no durable-ID mapping")); }
+            let durable = if let Some(mapping) = mapping { roots.0[IDS].as_ref().unwrap().attribute(mapping, ns("w16cid"), "durableId")? } else { None };
+            if let Some(durable) = &durable { roots.record(IDS, "w16cid", "durableId", Some(durable))?; }
+            let extensible = roots.record(EXTENSIBLE, "w16cex", "durableId", durable.as_deref())?;
+            if roots.0[EXTENSIBLE].is_some() && extensible.is_none() { return Err(invalid("Comment has no extensible metadata record")); }
             for (index, id) in [(1, extended), (2, mapping), (3, extensible)] { if let Some(id) = id { records[index].push(id); } }
         }
         let selected_anchor = |doc: &Document, id: usize| {

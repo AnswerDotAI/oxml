@@ -13,7 +13,8 @@ def check_content(name, children, valid, target='Office2007'):
     parent = tree.root.children[0] if name == 'w:sectPr' else tree.root
     assert parent.type_id is not None
     report = tree.validate(target=target)
-    errors = [i for i in report['issues'] if i['node'] == parent.node_id and i['rule_id'] == 'child-particle']
+    # `actual` is None for a child that lacks children of its own.
+    errors = [i for i in report['issues'] if i['rule_id'] == 'child-particle' and (i['node'] == parent.node_id or i['actual'])]
     assert [i['category'] for i in errors] == ([] if valid else ['schema']), report['issues']
 
 # ofapiTest/SequenceParticleValidatorTest.cs: TestSimpleSequence, TestSimpleSequence2, TestSimpleSequence3.
@@ -90,4 +91,4 @@ def test_leaf_content():
                 '<w:t><!-- ok -->Text 2</w:t><w:t>Text 3.<invalidElement/></w:t></w:r>'.encode())
     errors = [i for i in tree.validate()['issues'] if i['category'] == 'schema']
     nodes = {e.node_id: e.raw['qname'][1] for e in tree.elements()}
-    assert len(errors) == 2 and {nodes[i['node']] for i in errors} == {'webHidden', 't'}, errors
+    assert len(errors) == 2 and {nodes[i['node']] for i in errors} == {'invalidChild', 'invalidElement'}, errors
