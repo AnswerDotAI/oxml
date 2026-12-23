@@ -503,16 +503,13 @@ pub fn check_paragraph(doc: &Document, id: usize, boundaries: bool, history: boo
     if marks(doc, id).len() > 1 { return Err(unsupported("Conflicting paragraph-boundary revisions are unsupported")); }
     Ok(())
 }
-pub fn split_at(doc: &mut Document, paragraph: usize, index: usize, snapshot: Option<&Document>) -> Result<(usize, usize)> {
+pub fn split_at(doc: &mut Document, paragraph: usize, index: usize) -> Result<(usize, usize)> {
     let (parent, location) = doc.position(paragraph)?;
     let parent = parent.ok_or_else(|| invalid("Paragraph has no parent"))?;
     let properties = unique_child(doc, paragraph, "pPr")?;
     let prefix = doc.node(paragraph)?.children[..index].iter().copied().filter(|id| Some(*id) != properties).collect::<Vec<_>>();
-    let own_shell;
-    let snapshot = match snapshot {
-        Some(snapshot) => snapshot, None => { own_shell = shell(doc, Some(paragraph), &properties.into_iter().collect::<Vec<_>>())?; &own_shell }
-    };
-    let left = attach(doc, parent, location, snapshot)?;
+    let snapshot = shell(doc, Some(paragraph), properties.as_slice())?;
+    let left = attach(doc, parent, location, &snapshot)?;
     for local in ["paraId", "textId"] { doc.remove_attribute(left, W14, local)?; }
     for mark in marks(doc, left) { doc.remove(mark)?; }
     for id in prefix { doc.move_node(id, left, doc.node(left)?.children.len())?; }
@@ -539,7 +536,7 @@ pub fn split_paragraph(doc: &mut Document, id: usize, offset: usize) -> Result<(
     if offset > projected.len { return Err(invalid("Range positions are outside the story")); }
     preflight(doc, id, &projected, offset, offset, false, false)?;
     let index = boundary(doc, id, offset, Cut::Insertion)?;
-    split_at(doc, id, index, None)
+    split_at(doc, id, index)
 }
 pub fn join_paragraphs(doc: &mut Document, first: usize, second: usize) -> Result<usize> {
     check_paragraph(doc, first, false, false)?;
@@ -674,35 +671,33 @@ impl Range {
     pub fn replace_native(&self, text: &str) -> Result<Range> {
         self.editable()?;
         let (mut story, mut start) = (self.story.clone(), self.start);
-        let (parts, expressions, left_shell, multiline) = {
+        let (parts, expressions) = {
             let doc = self.story.xml.read()?;
             let (parts, expressions, multiline) = prepare_replacement(&doc, self.story.element, self.start, self.end, text)?;
             let first = parts[0].paragraph;
-            let left_shell = if multiline { Some(shell(&doc, Some(first), &child(&doc, first, "pPr").into_iter().collect::<Vec<_>>())?) } else { None };
             if multiline && name(&doc, self.story.element) == Some("p") {
                 story.element = doc.node(first)?.parent.ok_or_else(|| invalid("Paragraph has no parent"))?;
                 start = paragraphs(&doc, story.element, View::Current)?.iter().find(|r| r.paragraph == Some(first)).unwrap().position + parts[0].start;
             }
-            (parts, expressions, left_shell, multiline)
+            (parts, expressions)
         };
         if self.start == self.end && text.is_empty() { return Ok(self.clone()); }
         self.story.xml.edit(|doc| {
             let isolated = parts.into_iter().map(|part| isolate(doc, part, true)).collect::<Result<Vec<_>>>()?;
             let mut paragraph = isolated[0].paragraph;
-            let prefix = if multiline { isolated[0].index - content_start(doc, paragraph)? } else { 0 };
             for part in &isolated { for &run in &part.runs { doc.remove(run)?; } }
-            for part in &isolated[1..] { paragraph = join(doc, paragraph, part.paragraph)?; }
-            let mut index = if multiline { content_start(doc, paragraph)? + prefix } else { isolated[0].index };
+            let mut index = isolated[0].index;
             for (i, chunk) in expressions.iter().enumerate() {
                 for expression in chunk {
                     attach(doc, paragraph, index, expression)?;
                     index += 1;
                 }
                 if i + 1 < expressions.len() {
-                    (_, paragraph) = split_at(doc, paragraph, index, left_shell.as_ref())?;
+                    (_, paragraph) = split_at(doc, paragraph, index)?;
                     index = content_start(doc, paragraph)?;
                 }
             }
+            for part in &isolated[1..] { paragraph = join(doc, paragraph, part.paragraph)?; }
             Ok(())
         })?;
         Ok(Range { revision: story.xml.revision(), story, start, end: start + text.chars().count() })

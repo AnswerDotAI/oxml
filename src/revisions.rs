@@ -285,7 +285,7 @@ pub fn apply_replacement(
         }
         if i < new_breaks.len() {
             let left;
-            (left, paragraph) = split_at(doc, paragraph, index, None)?;
+            (left, paragraph) = split_at(doc, paragraph, index)?;
             created.push(add_mark(doc, left, &new_breaks[i])?);
             index = content_start(doc, paragraph)?;
         }

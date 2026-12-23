@@ -15,7 +15,6 @@ from . import _core
 __all__ = ['Element', 'Tree', 'Report', 'w', 'namespaces', 'namespace_uris']
 
 namespace_uris = _core.namespace_bindings()
-_prefixes = {uri: prefix for prefix, uri in namespace_uris.items()}
 namespaces = {prefix: SimpleNamespace() for prefix in namespace_uris}
 types, enums = {}, {}
 
@@ -67,7 +66,7 @@ class Element:
     def set_attribute(self, uri, local, value, prefix=None):
         "Set an attribute; an unbound `uri` is declared with `prefix`, or else with the SDK's prefix for it."
         if prefix or not uri: return self._tree.xml.set_attribute(self.node_id, uri, local, value, prefix)
-        self._tree.xml.set_attribute_ns(self.node_id, uri, local, value, _prefixes.get(uri, ''))
+        self._tree.xml.set_attribute_ns(self.node_id, uri, local, value)
 
     def remove_attribute(self, uri, local): self._tree.xml.remove_attribute(self.node_id, uri, local)
     def insert_xml(self, index, data):

@@ -1,7 +1,7 @@
 //! Conservative body comparison using the same native revision operations as explicit edits.
 use crate::{error::{Error, Result}, package::Package, revisions::{self, Metadata}, text::{self, View, W, W14, XML}, xml::{Attribute, Document, NodeKind}};
 use pyo3::prelude::*;
-use std::{collections::{BTreeMap, HashMap}, ops::Range};
+use std::{collections::{BTreeMap, HashMap, HashSet}, ops::Range};
 use text::Row;
 use unicode_segmentation::UnicodeSegmentation;
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -259,6 +259,19 @@ impl Cx<'_> {
 fn attribute(doc: &Document, id: usize, local: &str) -> String {
     doc.node(id).ok().and_then(|n| n.element()?.attribute(W, local).map(str::to_string)).unwrap_or_default()
 }
+fn bookmark_marker(doc: &Document, id: usize) -> bool { matches!(text::name(doc, id), Some("bookmarkStart" | "bookmarkEnd")) }
+
+fn bookmark_pairs(doc: &Document, nodes: &[usize]) -> Vec<[usize; 2]> {
+    let mut starts = HashMap::new();
+    let mut pairs = Vec::new();
+    for &id in nodes {
+        if !bookmark_marker(doc, id) { continue; }
+        let Ok(number) = attribute(doc, id, "id").parse::<i64>() else { continue };
+        if text::name(doc, id) == Some("bookmarkStart") { starts.insert(number, id); }
+        else if let Some(start) = starts.remove(&number) { pairs.push([start, id]); }
+    }
+    pairs
+}
 /// The content of a scratch paragraph's range, cut at its offsets, as standalone nodes ready to insert, with the bookmarks it wholly encloses.
 fn cut(source: &mut Document, start: usize, end: usize, whole: bool) -> Result<Vec<Document>> {
     let projected = text::paragraph(source, source.root, View::Current, false)?;
@@ -270,11 +283,8 @@ fn cut(source: &mut Document, start: usize, end: usize, whole: bool) -> Result<V
     while stop < children.len() && text::name(source, children[stop]) == Some("bookmarkEnd") { stop += 1; }
     // A bookmark lying wholly within the range travels with the copy; one straddling it stays with the old text.
     let nodes = &children[index..stop];
-    let ids = |kind| nodes.iter().filter(|&&id| text::name(source, id) == Some(kind)).map(|&id| attribute(source, id, "id")).collect::<Vec<_>>();
-    let (starts, ends) = (ids("bookmarkStart"), ids("bookmarkEnd"));
-    nodes.iter().filter(|&&id| match text::name(source, id) {
-        Some("bookmarkStart") => ends.contains(&attribute(source, id, "id")), Some("bookmarkEnd") => starts.contains(&attribute(source, id, "id")), _ => true
-    }).map(|&id| source.subtree(id)).collect()
+    let keep: HashSet<_> = bookmark_pairs(source, nodes).into_iter().flatten().collect();
+    nodes.iter().filter(|&&id| !bookmark_marker(source, id) || keep.contains(&id)).map(|&id| source.subtree(id)).collect()
 }
 fn region_diff(doc: &mut Document, scope: usize, region: &Region, cx: &Cx, metadata: &mut Metadata) -> Result<()> {
     for &id in &region.old { expand_links(doc, id, &cx.links[0])?; }
@@ -402,24 +412,24 @@ fn pair_properties(
 }
 /// Keep both bookmark locations under distinct IDs. Original markers become deletions, so resolving the revisions selects the right location without losing the information needed for rejection.
 fn settle_bookmarks(doc: &mut Document, scope: usize, metadata: &mut Metadata) -> Result<()> {
-    let markers = doc.descendants(scope)?.filter(|&id| matches!(text::name(doc, id), Some("bookmarkStart" | "bookmarkEnd"))).collect::<Vec<_>>();
-    let inserted = |id: usize| std::iter::successors(Some(id), |&id| doc.node(id).ok()?.parent).any(|id| text::name(doc, id) == Some("ins"));
-    let (inside, outside): (Vec<_>, Vec<_>) = markers.into_iter().partition(|&id| inserted(id));
-    let pairs = inside.iter().copied().filter(|&id| text::name(doc, id) == Some("bookmarkStart"))
-        .map(|start| (start, inside.iter().copied().filter(|&id| attribute(doc, id, "id") == attribute(doc, start, "id")).collect::<Vec<_>>()))
-        .collect::<Vec<_>>();
-    for (start, pair) in pairs {
-        let (name, fresh) = (attribute(doc, start, "name"), metadata.fresh().to_string());
+    let inserted = |id| std::iter::successors(Some(id), |&id| doc.node(id).ok()?.parent).any(|id| text::name(doc, id) == Some("ins"));
+    let (inside, outside): (Vec<_>, Vec<_>) = doc.descendants(scope)?.filter(|&id| bookmark_marker(doc, id)).partition(|&id| inserted(id));
+    let mut moved = HashSet::new();
+    for pair in bookmark_pairs(doc, &inside) {
+        moved.insert(attribute(doc, pair[0], "name"));
+        let fresh = metadata.fresh().to_string();
         for id in pair { doc.set_attribute(id, W, "id", &fresh, None)?; }
-        let stale = outside.iter().copied().filter(|&id| text::name(doc, id) == Some("bookmarkStart") && attribute(doc, id, "name") == name)
-            .map(|id| attribute(doc, id, "id")).collect::<Vec<_>>();
-        for &id in &outside {
-            if !stale.contains(&attribute(doc, id, "id")) { continue; }
+    }
+    if moved.is_empty() { return Ok(()); }
+    for pair in bookmark_pairs(doc, &outside) {
+        if !moved.contains(&attribute(doc, pair[0], "name")) { continue; }
+        for id in pair {
             let (parent, index) = doc.position(id)?;
-            if text::name(doc, parent.unwrap()) == Some("del") { continue; }
-            if text::name(doc, parent.unwrap()) != Some("p") { return Err(unsupported("Moved bookmark markers in unsupported containers")); }
+            let parent = parent.unwrap();
+            if text::name(doc, parent) == Some("del") { continue; }
+            if text::name(doc, parent) != Some("p") { return Err(unsupported("Moved bookmark markers in unsupported containers")); }
             let deletion = metadata.element("del", None)?;
-            let wrapper = text::attach(doc, parent.unwrap(), index, &deletion)?;
+            let wrapper = text::attach(doc, parent, index, &deletion)?;
             doc.move_node(id, wrapper, 0)?;
         }
     }

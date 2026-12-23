@@ -761,8 +761,8 @@ impl Xml {
     pub fn set_attribute(&self, id: usize, uri: &str, local: &str, value: &str, prefix: Option<&str>) -> Result<()> {
         self.edit(|doc| doc.set_attribute(id, uri, local, value, prefix))
     }
-    pub fn set_attribute_ns(&self, id: usize, uri: &str, local: &str, value: &str, preferred: &str) -> Result<String> {
-        self.edit(|doc| doc.set_attribute_ns(id, uri, local, value, preferred))
+    pub fn set_attribute_ns(&self, id: usize, uri: &str, local: &str, value: &str) -> Result<String> {
+        self.edit(|doc| doc.set_attribute_ns(id, uri, local, value, schema::prefix_of(uri)))
     }
     pub fn remove_attribute(&self, id: usize, uri: &str, local: &str) -> Result<()> { self.edit(|doc| doc.remove_attribute(id, uri, local)) }
     #[pyo3(signature=(id, uri, local, prefix=None))]
