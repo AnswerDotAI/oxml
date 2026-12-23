@@ -134,3 +134,10 @@ def test_imported_noninteger_number_validator_and_typed_setter(value):
     assert tree.root.val == value
     qualified = Tree(tree.bytes().replace(b' val=', b' c:val='))
     assert 'attribute-required' in rules(qualified.validate())
+
+
+def test_large_content_models_are_checked_to_the_end():
+    def check(end): return Tree(f'<w:document xmlns:w="{W}"><w:body>{"<w:p/>" * 3000}{end}</w:body></w:document>'.encode()).validate()
+    valid = check('<w:sectPr/>')
+    assert not valid['issues'] and not any(gap.startswith('particle') for gap in valid['coverage']['gaps'])
+    assert [(i['rule_id'], i['actual']) for i in check('<w:sectPr/><w:p/>')['issues']] == [('child-particle', [W, 'p'])]

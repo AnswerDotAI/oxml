@@ -291,7 +291,7 @@ pub fn shell(doc: &Document, template: Option<usize>, properties: &[usize]) -> R
 }
 pub fn word_element(local: &str) -> Element {
     Element { name: Name { uri: W.into(), local: local.into(), prefix: "w".into() }, attributes: Vec::new(),
-        namespaces: vec![(String::new(), String::new()), ("xml".into(), XML.into()), ("w".into(), W.into())] }
+        namespaces: vec![(String::new(), String::new()), ("xml".into(), XML.into()), ("w".into(), W.into())].into() }
 }
 pub fn attach(doc: &mut Document, parent: usize, index: usize, source: &Document) -> Result<usize> { doc.import_at(source, source.root, parent, index) }
 pub fn run_text(doc: &Document, template: Option<usize>, text: &str) -> Result<Document> {

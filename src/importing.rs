@@ -4,7 +4,7 @@ use crate::{
     package_schema::{declared_uri, story_nodes}, schema::insertion_position, text::{self, unique_child, W, W14}, xml::{Document, Xml}
 };
 use pyo3::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
@@ -32,7 +32,7 @@ fn fresh(value: &str, used: &mut HashSet<String>, limit: Option<usize>) -> Strin
 }
 
 fn inherit_ignorable(source: &Document, id: usize, copy: &mut Document) -> Result<()> {
-    let mut namespaces = std::collections::BTreeSet::new();
+    let mut namespaces = BTreeSet::new();
     let mut ancestor = source.node(id)?.parent;
     while let Some(id) = ancestor {
         let node = source.node(id)?;
@@ -57,7 +57,7 @@ fn inherit_ignorable(source: &Document, id: usize, copy: &mut Document) -> Resul
     Ok(())
 }
 
-#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+#[derive(Clone, Copy, Hash, Eq, Ord, PartialEq, PartialOrd)]
 enum Kind { Content, Styles, Numbering }
 impl Kind {
     fn part(self) -> &'static str {
@@ -72,8 +72,10 @@ struct Import<'a> {
     source: &'a mut PackageData, destination: &'a mut PackageData, parent: Xml, parent_id: usize, target_uri: String, entries: Vec<Entry>,
     styles: HashMap<String, String>, nums: HashMap<i64, String>, abstracts: HashMap<i64, String>, style_ids: HashSet<String>, style_names: HashSet<String>,
     part_names: HashSet<String>, ids: HashMap<&'static str, HashSet<i64>>, bookmarks: HashMap<(String, i64), Bookmark>, bookmark_names: HashSet<String>,
-    anchors: Vec<(usize, usize, String)>, relationships: HashMap<(String, Kind, String), Link>, images: HashMap<String, Image>,
-    source_rels: HashMap<String, Vec<Relationship>>, source_definitions: HashMap<Kind, (String, Xml)>
+    anchors: Vec<(usize, usize, String)>,
+    // Ordered, so the same import always writes the same relationship IDs and part order.
+    relationships: BTreeMap<(String, Kind, String), Link>, images: BTreeMap<String, Image>, source_rels: HashMap<String, Vec<Relationship>>,
+    source_definitions: HashMap<Kind, (String, Xml)>,
 }
 
 impl<'a> Import<'a> {
@@ -81,7 +83,7 @@ impl<'a> Import<'a> {
         let part_names = destination.part_names().into_iter().map(|name| name.to_lowercase()).collect();
         let mut operation = Self { source, destination, parent, parent_id, target_uri, part_names, entries: Vec::new(), styles: HashMap::new(),
             nums: HashMap::new(), abstracts: HashMap::new(), style_ids: HashSet::new(), style_names: HashSet::new(), ids: HashMap::new(),
-            bookmarks: HashMap::new(), bookmark_names: HashSet::new(), anchors: Vec::new(), relationships: HashMap::new(), images: HashMap::new(),
+            bookmarks: HashMap::new(), bookmark_names: HashSet::new(), anchors: Vec::new(), relationships: BTreeMap::new(), images: BTreeMap::new(),
             source_rels: HashMap::new(), source_definitions: HashMap::new() };
         if let Some(uri) = declared_uri(operation.destination, Kind::Styles.part(), false)? {
             let xml = operation.destination.load_xml(&uri)?;
@@ -196,37 +198,39 @@ impl<'a> Import<'a> {
         Ok(mapped)
     }
 
+    /// Choose an unused destination part for the image at `source`, copying each image once.
+    fn image(&mut self, source: String) -> Result<String> {
+        if let Some(image) = self.images.get(&source) { return Ok(image.uri.clone()); }
+        if !self.source.relationships(&source)?.is_empty() { return Err(unsupported("Image has additional package dependencies")); }
+        let base = source.rsplit('/').next().unwrap();
+        let (stem, extension) = base.rsplit_once('.').map_or((base, String::new()), |(stem, extension)| (stem, format!(".{extension}")));
+        let directory = self.destination.main_part().rsplit_once('/').map_or("", |(directory, _)| directory);
+        let stem = format!("{directory}/media/{stem}");
+        let mut uri = format!("{stem}{extension}");
+        let mut index = 0;
+        while !self.part_names.insert(uri.to_lowercase()) {
+            index += 1;
+            uri = format!("{stem}_{index}{extension}");
+        }
+        let image = Image { uri: uri.clone(), content_type: self.source.content_type(&source)?, data: self.source.data(&source)? };
+        self.images.insert(source, image);
+        Ok(uri)
+    }
+
     fn relationship(&mut self, entry: usize, node: usize, source_uri: &str, uri: &str, local: &str, ident: &str) -> Result<()> {
         let key = (source_uri.to_string(), self.entries[entry].kind, ident.to_string());
         if !self.relationships.contains_key(&key) {
             if !self.source_rels.contains_key(source_uri) { self.source_rels.insert(source_uri.to_string(), self.source.relationships(source_uri)?); }
-            let rel = self.source_rels[source_uri].iter().find(|r| r.id == ident)
+            let relationship = self.source_rels[source_uri].iter().find(|r| r.id == ident)
                 .ok_or_else(|| invalid(format!("Missing relationship {ident} in {source_uri}")))?.clone();
-            if rel.kind != format!("{R}/image") && rel.kind != format!("{R}/hyperlink") {
-                return Err(unsupported(format!("Unsupported imported relationship: {}", rel.kind)));
+            let image = relationship.kind == format!("{R}/image");
+            if !image && relationship.kind != format!("{R}/hyperlink") {
+                return Err(unsupported(format!("Unsupported imported relationship: {}", relationship.kind)));
             }
-            let mut target = rel.target.clone();
-            if rel.mode == "Internal" {
-                if rel.kind != format!("{R}/image") { return Err(unsupported("Internal hyperlink package targets are unsupported")); }
-                let source = self.source.relationship_target(source_uri, &rel.target)?;
-                if !self.images.contains_key(&source) {
-                    if !self.source.relationships(&source)?.is_empty() { return Err(unsupported("Image has additional package dependencies")); }
-                    let base = source.rsplit('/').next().unwrap();
-                    let (stem, extension) = base.rsplit_once('.').map_or((base, String::new()), |(stem, extension)| (stem, format!(".{extension}")));
-                    let directory = self.destination.main_part().rsplit_once('/').map_or("", |(directory, _)| directory);
-                    let stem = format!("{directory}/media/{stem}");
-                    let mut name = format!("{stem}{extension}");
-                    let mut index = 0;
-                    while self.part_names.contains(&name.to_lowercase()) {
-                        index += 1;
-                        name = format!("{stem}_{index}{extension}");
-                    }
-                    self.part_names.insert(name.to_lowercase());
-                    self.images.insert(source.clone(), Image { uri: name, content_type: self.source.content_type(&source)?, data: self.source.data(&source)? });
-                }
-                target = self.images[&source].uri.clone();
-            }
-            self.relationships.insert(key.clone(), Link { relationship: rel, target, refs: Vec::new() });
+            let target = if relationship.mode != "Internal" { relationship.target.clone() }
+            else if image { self.image(self.source.relationship_target(source_uri, &relationship.target)?)? }
+            else { return Err(unsupported("Internal hyperlink package targets are unsupported")); };
+            self.relationships.insert(key.clone(), Link { relationship, target, refs: Vec::new() });
         }
         self.relationships.get_mut(&key).unwrap().refs.push((entry, node, uri.into(), local.into()));
         Ok(())

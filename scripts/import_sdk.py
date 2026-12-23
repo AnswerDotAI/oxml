@@ -21,16 +21,23 @@ CUSTOM_XML_ATTRIBUTES = [
 
 
 def _fields(names, **rules):
-    "Bare fields accept any value. A rule names a nested kind or lists allowed values."
+    "Bare fields accept any value. A rule names a nested kind, lists allowed values or checks the value at its source location."
     return dict.fromkeys(names.split()) | rules
 
+
+def _attribute_type(value, loc):
+    if value.partition('<')[0] not in SIMPLE_TYPES: unknown(loc, 'unknown_simple_type', value)
+
+
+def _apps(value, loc):
+    if not set(value.split(', ')) <= {'All', 'Word', 'Excel', 'PowerPoint'}: unknown(loc, 'semantic:unknown_value', value)
 
 FIELDS = dict(
     schema=_fields('TargetNamespace', Types='type', Enums='enum'),
     type=_fields('Name ClassName Summary Part BaseClass IsAbstract IsDerived IsLeafText IsLeafElement AdditionalElements',
         CompositeType='Other OneSequence OneChoice OneAll'.split(), Version=VERSIONS,
         Attributes='attribute', Children='child', Validators='validator', Particle='particle'),
-    attribute=_fields('QName PropertyName PropertyComments', Type=SIMPLE_TYPES, Version=VERSIONS, Validators='validator'),
+    attribute=_fields('QName PropertyName PropertyComments', Type=_attribute_type, Version=VERSIONS, Validators='validator'),
     child=_fields('Name PropertyName PropertyComments'),
     particle=_fields('Name Namespace RequireFilter', Kind='Element Any Choice Sequence All Group'.split(),
         Occurs='occurrence', InitialVersion=VERSIONS, Items='particle'),
@@ -48,7 +55,7 @@ FIELDS = dict(
     namespace=_fields('Prefix Uri', Version=VERSIONS),
     typed_namespace=_fields('Prefix Namespace'),
     typed=_fields('Name ClassName PartClassName'),
-    semantic=_fields('Context Test', Version=VERSIONS, App='All Word Excel PowerPoint'.split()))
+    semantic=_fields('Context Test', Version=VERSIONS, App=_apps))
 
 
 def git(repo, *args, binary=False):
@@ -83,11 +90,8 @@ def _check_object(obj, kind, source):
         if key not in fields: unknown(loc, kind + ':unknown_field', value)
         rule = fields[key]
         if isinstance(rule, str): check(value, rule, loc)
-        elif (kind, key) == ('attribute', 'Type'):
-            if value.partition('<')[0] not in rule: unknown(loc, 'unknown_simple_type', value)
-        elif rule:
-            values = value.split(', ') if (kind, key) == ('semantic', 'App') else [value]
-            if any(v not in rule for v in values): unknown(loc, kind + ':unknown_value', value)
+        elif callable(rule): rule(value, loc)
+        elif rule and value not in rule: unknown(loc, kind + ':unknown_value', value)
 
 
 def particles(particle):

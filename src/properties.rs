@@ -16,7 +16,7 @@ fn core_prefix(name: &str) -> Result<&'static str> {
 fn element(prefix: &str, local: &str) -> Element {
     let uri = s(&schema::schema()["namespaces"][prefix]);
     Element { name: Name { uri: uri.into(), local: local.into(), prefix: prefix.into() }, attributes: Vec::new(),
-        namespaces: vec![("".into(), "".into()), ("xml".into(), text::XML.into()), (prefix.into(), uri.into())] }
+        namespaces: vec![("".into(), "".into()), ("xml".into(), text::XML.into()), (prefix.into(), uri.into())].into() }
 }
 fn find(doc: &Document, uri: &str, local: &str) -> Result<Option<usize>> {
     let mut found = None;
