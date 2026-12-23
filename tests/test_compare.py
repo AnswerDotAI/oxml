@@ -138,6 +138,7 @@ def test_moved_bookmarked_paragraph_keeps_one_bookmark(accept):
     before = document(paragraph(('cap', '')), paragraph(('first', '')), paragraph(('last', '')))
     after = document(paragraph(('first', '')), paragraph(('last', '')), paragraph(('cap', '')))
     for doc in (before, after): doc.bookmarks.add(doc.story.find('cap'), 'Cap')
+    next(after.main.xml.elements(w.BookmarkEnd)).set_attribute(namespace_uris['w'], 'id', f"{after.bookmarks['Cap'].id:03}")
     result = checked_compare(before, after)
     result = Document.from_bytes(result.bytes())
     for view, expected in [('current', after), ('original', before)]:
