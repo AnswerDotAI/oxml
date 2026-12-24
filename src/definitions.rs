@@ -1,13 +1,15 @@
 //! Explicit styles and numbering. Shared property helpers edit the existing native tree.
-use crate::{error::{Error, Result}, package::Package, package_schema, schema, text::{self, name, unique_child, W}, xml::{self, Document, NodeKind, Xml}};
+use crate::{
+    error::{invalid, unsupported, Error, Result}, package::Package, package_schema, schema, text::{self, name, unique_child, W},
+    xml::{self, Document, NodeKind, Xml}
+};
 use pyo3::prelude::*;
 use std::collections::HashSet;
 
-fn invalid(message: impl Into<String>) -> Error { Error::Invalid(message.into()) }
 pub fn children<'a>(doc: &'a Document, parent: usize, local: &'a str) -> Result<impl Iterator<Item = usize> + 'a> {
     Ok(doc.element_children(parent)?.filter(move |&id| name(doc, id) == Some(local)))
 }
-pub fn word_attribute<'a>(doc: &'a Document, id: usize, local: &str) -> Option<&'a str> { doc.node(id).ok()?.element()?.attribute(W, local) }
+pub fn word_attribute<'a>(doc: &'a Document, id: usize, local: &str) -> Option<&'a str> { doc.attribute(id, W, local) }
 pub fn append(doc: &mut Document, parent: usize, local: &str) -> Result<usize> { doc.add(Some(parent), NodeKind::Element(text::word_element(local))) }
 pub fn ensure(doc: &mut Document, parent: usize, local: &str) -> Result<usize> {
     if let Some(id) = unique_child(doc, parent, local)? { return Ok(id); }
@@ -29,9 +31,9 @@ fn append_value(doc: &mut Document, parent: usize, local: &str, value: &str) -> 
     set_word_attribute(doc, id, "val", value)?;
     Ok(id)
 }
-fn part_xml(package: &Package, name: &str, create: bool) -> Result<Option<Xml>> {
+pub(crate) fn part_xml(package: &Package, name: &str, create: bool) -> Result<Option<Xml>> {
     let mut package = package.lock()?;
-    package_schema::declared_uri(&mut package, name, create)?.map(|uri| package.load_xml(&uri)).transpose()
+    Ok(package_schema::declared(&mut package, name, create)?.map(|(_, xml)| xml))
 }
 fn integer(value: i64, label: &str, maximum: i64) -> Result<()> {
     if !(0..=maximum).contains(&value) { return Err(invalid(format!("{label} must be an integer between 0 and {maximum}"))); }
@@ -39,7 +41,7 @@ fn integer(value: i64, label: &str, maximum: i64) -> Result<()> {
 }
 fn number(doc: &Document, id: usize, attr: &str) -> Result<i64> {
     doc.node(id)?;
-    word_attribute(doc, id, attr).ok_or_else(|| invalid(format!("Missing {attr}")))?.trim_matches([' ', '\t', '\r', '\n']).parse()
+    word_attribute(doc, id, attr).ok_or_else(|| invalid(format!("Missing {attr}")))?.trim_matches(xml::space).parse()
         .map_err(|_| invalid(format!("Invalid {attr}")))
 }
 pub fn find_id(doc: &Document, root: usize, local: &str, attr: &str, value: i64) -> Result<Option<usize>> {
@@ -245,7 +247,7 @@ impl NumberingInstance {
         }
         let definition = self.definition_id(doc)?;
         if find_id(doc, definition, "lvl", "ilvl", level)?.is_some() { return Ok(()); }
-        if unique_child(doc, definition, "numStyleLink")?.is_some() { return Err(Error::Unsupported("Linked numbering styles are not resolved".into())); }
+        if unique_child(doc, definition, "numStyleLink")?.is_some() { return Err(unsupported("Linked numbering styles are not resolved")); }
         Err(invalid("Level is not defined by this numbering instance"))
     }
 }

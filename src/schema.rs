@@ -1,10 +1,10 @@
 //! SDK descriptor interpreter. Unsupported mechanisms are reported, never treated as successful checks.
-use crate::error::{Error, Result};
-use crate::xml;
-use crate::xml::{Document, Node, NodeKind, Xml};
+use crate::error::{invalid, Error, Result};
+use crate::xml::{self, Document, Element, Node, Xml, XML_NS};
 use pyo3::prelude::*;
 use regex::Regex;
 use serde_json::{json, Value};
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -17,20 +17,37 @@ pub(crate) fn s(v: &Value) -> &str { v.as_str().unwrap_or("") }
 pub(crate) fn arr(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or(&[]) }
 fn rank(v: &str) -> Option<u8> { if v.is_empty() { Some(0) } else { VERSIONS.iter().position(|version| *version == v).map(|i| i as u8) } }
 pub(crate) fn available(v: &str, target: &str) -> bool { matches!((rank(v), rank(target)), (Some(a), Some(b)) if a <= b) }
-pub fn check_target(target: &str) -> Result<()> { if VERSIONS.contains(&target) { Ok(()) } else { Err(Error::Invalid("unknown validation target".into())) } }
-pub(crate) fn expanded(q: &str) -> (&str, &str) { let (prefix, local) = q.split_once(':').unwrap_or(("", q)); (s(&schema()["namespaces"][prefix]), local) }
-fn matches(n: &Node, q: &str) -> bool { let (uri, local) = expanded(q); n.element().is_some_and(|e| e.name.local == local && e.name.uri == uri) }
+pub fn check_target(target: &str) -> Result<()> { if VERSIONS.contains(&target) { Ok(()) } else { Err(invalid("unknown validation target")) } }
+pub(crate) fn namespace(prefix: &str) -> &'static str { s(&schema()["namespaces"][prefix]) }
+pub(crate) fn expanded(q: &str) -> (&'static str, &str) { let (prefix, local) = q.split_once(':').unwrap_or(("", q)); (namespace(prefix), local) }
 fn qname(id: &str) -> &str { id.rsplit('/').next().unwrap_or("") }
 fn attribute<'a>(n: &'a Node, q: &str) -> Option<&'a str> { let (uri, local) = expanded(q); n.element()?.attribute(uri, local) }
 fn ancestors(doc: &Document, id: usize) -> impl Iterator<Item = &Node> {
     std::iter::successors(Some(id), |id| doc.node(*id).ok()?.parent).map(|id| doc.node(id).expect("live ancestor"))
 }
-fn children(doc: &Document, id: usize) -> Vec<usize> {
-    doc.node(id).expect("live parent").children.iter().copied().filter(|id| doc.node(*id).is_ok_and(|n| n.element().is_some())).collect()
-}
+fn children(doc: &Document, id: usize) -> Vec<usize> { doc.element_children(id).expect("live parent").collect() }
 fn issue(rule: &str, category: &str, node: usize, expected: impl Into<Value>, actual: impl Into<Value>, provenance: &Value) -> Value {
     json!({"rule_id":rule,"category":category,"severity":"error","node":node,"expected":expected.into(),"actual":actual.into(),
         "rule_provenance":provenance})
+}
+/// What validation found and how much it checked.
+#[derive(Default)]
+pub struct Report { pub issues: Vec<Value>, pub nodes: usize, pub semantic_checks: usize, pub skipped: Vec<Value>, pub gaps: BTreeSet<String> }
+impl Report {
+    /// Add the report of the package part `uri`, naming the part in its issues and skipped regions.
+    pub(crate) fn add_part(&mut self, uri: &str, target: &str, mut part: Report) {
+        for issue in &mut part.issues { issue["target"] = target.into(); }
+        for value in part.issues.iter_mut().chain(&mut part.skipped) { value["part_uri"] = uri.into(); }
+        self.issues.extend(part.issues);
+        self.skipped.extend(part.skipped);
+        self.gaps.extend(part.gaps);
+        self.nodes += part.nodes;
+        self.semantic_checks += part.semantic_checks;
+    }
+    pub fn json(self, target: &str) -> Value {
+        json!({"issues":self.issues,"target":target,"source":schema()["source"],"coverage":{"schema_nodes_checked":self.nodes,
+            "semantic_checks":self.semantic_checks,"gaps":self.gaps,"skipped_regions":self.skipped,"complete":false}})
+    }
 }
 
 #[pyfunction]
@@ -68,9 +85,9 @@ type QName = (&'static str, &'static str);
 #[derive(Default)]
 struct SchemaIndex {
     roots: HashMap<QName, Option<&'static str>>, root_candidates: HashMap<QName, Vec<&'static str>>,
-    children: HashMap<&'static str, HashMap<QName, Option<&'static str>>>, semantics: HashMap<QName, Vec<(usize, &'static Value)>>,
-    element_versions: HashMap<QName, u8>, namespace_versions: HashMap<&'static str, u8>, enums: HashMap<&'static str, &'static Value>,
-    particles: HashMap<&'static str, Particle>, child_order: HashMap<&'static str, HashMap<QName, usize>>
+    children: HashMap<&'static str, HashMap<QName, Option<&'static str>>>, semantics: HashMap<QName, Vec<Rule>>, element_versions: HashMap<QName, u8>,
+    namespace_versions: HashMap<&'static str, u8>, enums: HashMap<&'static str, &'static Value>, particles: HashMap<&'static str, Particle>,
+    child_order: HashMap<&'static str, HashMap<QName, usize>>
 }
 
 fn schema_index() -> &'static SchemaIndex {
@@ -96,30 +113,27 @@ fn schema_index() -> &'static SchemaIndex {
             let choices = if modelled.len() == 1 { &modelled } else { ids };
             index.roots.insert(*name, (choices.len() == 1).then(|| choices[0]));
         }
-        for (i, rule) in arr(&schema()["semantics"]).iter().enumerate() { index.semantics.entry(expanded(s(&rule["Context"]))).or_default().push((i, rule)); }
+        for (number, source) in arr(&schema()["semantics"]).iter().enumerate() {
+            index.semantics.entry(expanded(s(&source["Context"]))).or_default().push(Rule { number, source, check: Check::compile(s(&source["Test"])) });
+        }
         for definition in schema()["enums"].as_object().unwrap().values() { index.enums.insert(s(&definition["full_name"]), definition); }
         index
     })
 }
 
-pub fn enum_contains(full_name: &str, value: &str) -> bool {
-    schema_index().enums.get(full_name).is_some_and(|e| arr(&e["Facets"]).iter().any(|f| s(&f["Value"]) == value))
-}
+fn has_facet(definition: &Value, value: &str) -> bool { arr(&definition["Facets"]).iter().any(|f| s(&f["Value"]) == value) }
+pub fn enum_contains(full_name: &str, value: &str) -> bool { schema_index().enums.get(full_name).is_some_and(|e| has_facet(e, value)) }
 
 fn resolve(n: &Node, parent: Option<&str>) -> Option<&'static str> {
     let index = schema_index();
     let choices = match parent { Some(parent) => index.children.get(parent)?, None => &index.roots };
-    let name = &n.element()?.name;
-    choices.get(&(name.uri.as_str(), name.local.as_str())).copied().flatten()
+    choices.get(&n.element()?.name.expanded()).copied().flatten()
 }
 
 pub fn document_type(doc: &Document, id: usize) -> Result<Option<&'static str>> {
-    if doc.node(id)?.element().is_none() { return Err(Error::Invalid("Expected an XML element".into())); }
-    let mut path = ancestors(doc, id).collect::<Vec<_>>();
-    path.reverse();
-    let mut context = None;
-    for node in path { if node.element().unwrap().name.uri != MC { context = resolve(node, context.as_deref()); } }
-    Ok(if doc.node(id)?.element().unwrap().name.uri == MC { None } else { context })
+    if doc.element(id)?.name.uri == MC { return Ok(None); }
+    let path = ancestors(doc, id).filter(|n| n.element().unwrap().name.uri != MC).collect::<Vec<_>>();
+    Ok(path.into_iter().rev().fold(None, |context, node| resolve(node, context)))
 }
 
 #[pyfunction]
@@ -139,7 +153,7 @@ pub fn child_of_type(xml: &Xml, parent: usize, type_id: Option<&str>) -> Result<
     let mut found = None;
     for id in doc.element_children(parent)? {
         if type_id.is_some() && document_type(&doc, id)? != type_id { continue; }
-        if found.replace(id).is_some() { return Err(Error::Invalid(format!("Multiple {} children", type_id.unwrap_or("Element")))); }
+        if found.replace(id).is_some() { return Err(invalid(format!("Multiple {} children", type_id.unwrap_or("Element")))); }
     }
     Ok(found)
 }
@@ -199,8 +213,8 @@ fn content_order(doc: &Document, parent: usize) -> Result<Option<(&'static str, 
 fn child_ranks(doc: &Document, parent: usize, order: &HashMap<QName, usize>) -> Result<Option<Vec<(usize, usize)>>> {
     let mut ranks = Vec::new();
     for id in children(doc, parent) {
-        let name = &doc.node(id)?.element().unwrap().name;
-        let Some(&rank) = order.get(&(name.uri.as_str(), name.local.as_str())) else { return Ok(None) };
+        let name = &doc.element(id)?.name;
+        let Some(&rank) = order.get(&name.expanded()) else { return Ok(None) };
         ranks.push((id, rank));
     }
     Ok(Some(ranks))
@@ -214,10 +228,10 @@ fn unranked(doc: &Document, parent: usize) -> Result<String> {
         if let Some(up) = node.parent {
             return Ok(match document_type(doc, up)? {
                 Some(context) => format!("{name} has no unambiguous type inside {context}"),
-                None => format!("{name} has no schema type because {} has none", doc.node(up)?.element().unwrap().name.lexical()),
+                None => format!("{name} has no schema type because {} has none", doc.element(up)?.name.lexical()),
             });
         }
-        return Ok(match schema_index().root_candidates.get(&(element.name.uri.as_str(), element.name.local.as_str())) {
+        return Ok(match schema_index().root_candidates.get(&element.name.expanded()) {
             Some(candidates) if candidates.len() > 1 => {
                 format!("{name} has no schema type on its own: it could be {}; build it inside its parent or attach it to a live one", candidates.join(" or "))
             }
@@ -227,8 +241,8 @@ fn unranked(doc: &Document, parent: usize) -> Result<String> {
     let Some(order) = schema_index().child_order.get(type_id) else { return Ok(format!("{type_id} has no child content model")) };
     if order.is_empty() { return Ok(format!("{type_id} has no fixed child order")); }
     for id in children(doc, parent) {
-        let child = &doc.node(id)?.element().unwrap().name;
-        if !order.contains_key(&(child.uri.as_str(), child.local.as_str())) { return Ok(format!("{} has no unambiguous slot in {type_id}", child.lexical())); }
+        let child = &doc.element(id)?.name;
+        if !order.contains_key(&child.expanded()) { return Ok(format!("{} has no unambiguous slot in {type_id}", child.lexical())); }
     }
     Ok(format!("{name} is in schema order"))
 }
@@ -257,11 +271,11 @@ pub fn reorder(doc: &mut Document, parent: usize, deep: bool, strict: bool) -> R
     Ok(())
 }
 pub fn insertion_position(doc: &mut Document, parent: usize, uri: &str, local: &str) -> Result<usize> {
-    let Some((type_id, order)) = content_order(doc, parent)? else { return Err(Error::Invalid(format!("{}; supply index=", unranked(doc, parent)?))) };
+    let Some((type_id, order)) = content_order(doc, parent)? else { return Err(invalid(format!("{}; supply index=", unranked(doc, parent)?))) };
     let Some(&rank) = order.get(&(uri, local)) else {
-        return Err(Error::Invalid(format!("{} has no unambiguous slot in {type_id}; supply index=", qualified(uri, local))));
+        return Err(invalid(format!("{} has no unambiguous slot in {type_id}; supply index=", qualified(uri, local))));
     };
-    let Some(ranks) = child_ranks(doc, parent, order)? else { return Err(Error::Invalid(format!("{}; supply index=", unranked(doc, parent)?))) };
+    let Some(ranks) = child_ranks(doc, parent, order)? else { return Err(invalid(format!("{}; supply index=", unranked(doc, parent)?))) };
     let ranks = sort_children(doc, parent, ranks)?;
     let children = &doc.node(parent)?.children;
     Ok(ranks.iter().find(|&&(_, r)| r > rank).map_or(children.len(), |(id, _)| children.iter().position(|c| c == id).unwrap()))
@@ -341,7 +355,7 @@ fn datetime(value: &str, gaps: &mut BTreeSet<String>) -> bool {
 }
 
 pub(crate) fn boolean(kind: &str, value: &str) -> Option<bool> {
-    let value = match kind { "BooleanValue" => value.trim_matches([' ', '\t', '\r', '\n']), "OnOffValue" => value, _ => return None };
+    let value = match kind { "BooleanValue" => value.trim_matches(xml::space), "OnOffValue" => value, _ => return None };
     match value {
         "true" | "1" => Some(true), "false" | "0" => Some(false), "on" if kind == "OnOffValue" => Some(true), "off" if kind == "OnOffValue" => Some(false),
         _ => None
@@ -349,7 +363,7 @@ pub(crate) fn boolean(kind: &str, value: &str) -> Option<bool> {
 }
 
 fn lexical(kind: &str, value: &str, gaps: &mut BTreeSet<String>) -> bool {
-    let number = value.trim_matches([' ', '\t', '\r', '\n']);
+    let number = value.trim_matches(xml::space);
     match kind {
         "StringValue" => true,
         "BooleanValue" | "OnOffValue" => boolean(kind, value).is_some(),
@@ -378,7 +392,7 @@ fn lexical(kind: &str, value: &str, gaps: &mut BTreeSet<String>) -> bool {
             match definition {
                 Some(e) => {
                     if arr(&e["Facets"]).iter().any(|f| f.get("Version").is_some()) { gaps.insert(format!("enum-facet-version:{name}")); }
-                    arr(&e["Facets"]).iter().any(|f| s(&f["Value"]) == value)
+                    has_facet(e, value)
                 }
                 None => { gaps.insert(format!("enum-source:{name}")); true }
             }
@@ -391,62 +405,47 @@ fn validator(v: &Value, value: &str, kind: &str, gaps: &mut BTreeSet<String>) ->
     let name = s(&v["Name"]);
     let override_type = s(&v["Type"]);
     let kind = if override_type.is_empty() { kind }
-    else if let Some(kind) = schema()["simple_types"][override_type].as_str() { kind }
-    else if name == "EnumValidator" {
-        if let Some(e) = schema()["enums"].get(override_type) { return arr(&e["Facets"]).iter().any(|f| s(&f["Value"]) == value); }
+    else if let Some(kind) = schema()["simple_types"][override_type].as_str() { kind } else {
+        let definition = &schema()["enums"][override_type];
+        if name == "EnumValidator" && !definition.is_null() { return has_facet(definition, value); }
         gaps.insert(format!("validator-type:{override_type}"));
         return true;
-    } else { gaps.insert(format!("validator-type:{override_type}")); return true; };
-    if v["IsList"].as_bool().unwrap_or(false) {
-        if !lexical(&format!("ListValue<{kind}>"), value, gaps) { return false; }
+    };
+    if v["IsList"] == true {
         if !arr(&v["Arguments"]).is_empty() { gaps.insert(format!("list-facets:{name}")); }
-        return true;
+        return lexical(&format!("ListValue<{kind}>"), value, gaps);
     }
     if !lexical(kind, value, gaps) { return false; }
-    if !["NumberValidator", "StringValidator"].contains(&name) {
-        if !["RequiredValidator", "OfficeVersionValidator"].contains(&name) { gaps.insert(format!("validator:{name}")); }
-        return true;
-    }
-    // SDK TryGetValue applies bounds only to numeric primitives, not booleans, decimals or dates.
-    if name == "NumberValidator" && !matches!(
+    let numeric = matches!(
         kind, "ByteValue" | "SByteValue" | "Int16Value" | "UInt16Value" | "Int32Value" | "UInt32Value" | "Int64Value" | "UInt64Value" | "IntegerValue"
             | "DoubleValue" | "SingleValue"
-    ) { return true; }
-    let number = value.trim_matches([' ', '\t', '\r', '\n']);
+    );
+    match name {
+        "StringValidator" => (),
+        // SDK TryGetValue applies bounds only to numeric primitives, not booleans, decimals or dates.
+        "NumberValidator" if numeric => (),
+        "NumberValidator" | "RequiredValidator" | "OfficeVersionValidator" => return true,
+        _ => { gaps.insert(format!("validator:{name}")); return true; }
+    }
+    let number = value.trim_matches(xml::space);
     arr(&v["Arguments"]).iter().all(|a| {
         let key = s(&a["Name"]);
         let val = s(&a["Value"]);
+        if key.starts_with("Is") && val.eq_ignore_ascii_case("false") { return true; }
         let bound = val.parse::<i128>().ok();
-        let compare = |b: i128| {
-            if matches!(kind, "DoubleValue" | "SingleValue") { float(number, kind == "SingleValue").and_then(|n| n.partial_cmp(&(b as f64))) }
-            else { number.parse::<i128>().ok().map(|n| n.cmp(&b)) }
-        };
+        // The schema's bounds are all far below 2^53, so f64 holds them exactly.
+        let compare = |b: i128, holds: fn(Ordering) -> bool| float(number, kind == "SingleValue").and_then(|n| n.partial_cmp(&(b as f64))).is_some_and(holds);
         let length = if kind == "HexBinaryValue" { value.len() / 2 }
         else if kind == "Base64BinaryValue" { base64(value).map_or(0, |b| b.len()) }
         else { value.encode_utf16().count() } as i128;
-        use std::cmp::Ordering::{Equal, Greater, Less};
         match (key, bound) {
-            ("MinInclusive", Some(b)) => matches!(compare(b), Some(Equal | Greater)),
-            ("MaxInclusive", Some(b)) => matches!(compare(b), Some(Equal | Less)),
-            ("MinExclusive", Some(b)) => compare(b) == Some(Greater),
-            ("MaxExclusive", Some(b)) => compare(b) == Some(Less),
-            ("IsPositive", _) => val.eq_ignore_ascii_case("false") || compare(0) == Some(Greater),
-            ("IsNonNegative", _) => val.eq_ignore_ascii_case("false") || matches!(compare(0), Some(Equal | Greater)),
-            ("MinLength", Some(b)) => length >= b,
-            ("MaxLength", Some(b)) => length <= b,
-            ("Length", Some(b)) => length == b,
-            ("Pattern", _) => pattern(val, value, gaps),
-            ("IsId" | "IsNcName", _) => val.eq_ignore_ascii_case("false") || xml::check_local(value).is_ok() && (key != "IsNcName" || length <= 255),
-            ("IsQName", _) => {
-                val.eq_ignore_ascii_case("false") || {
-                    let names = value.split(':').collect::<Vec<_>>();
-                    names.len() <= 2 && names.iter().all(|n| xml::check_local(n).is_ok())
-                }
-            }
-            ("IsToken", _) => {
-                val.eq_ignore_ascii_case("false")
-                    || !value.starts_with(' ') && !value.ends_with(' ') && !value.contains("  ") && !value.contains(['\t', '\n', '\r'])
-            }
+            ("MinInclusive", Some(b)) => compare(b, Ordering::is_ge), ("MaxInclusive", Some(b)) => compare(b, Ordering::is_le),
+            ("MinExclusive", Some(b)) => compare(b, Ordering::is_gt), ("MaxExclusive", Some(b)) => compare(b, Ordering::is_lt),
+            ("IsPositive", _) => compare(0, Ordering::is_gt), ("IsNonNegative", _) => compare(0, Ordering::is_ge), ("MinLength", Some(b)) => length >= b,
+            ("MaxLength", Some(b)) => length <= b, ("Length", Some(b)) => length == b, ("Pattern", _) => pattern(val, value, gaps),
+            ("IsId", _) => xml::check_local(value).is_ok(), ("IsNcName", _) => xml::check_local(value).is_ok() && length <= 255,
+            ("IsQName", _) => value.split(':').count() <= 2 && value.split(':').all(|n| xml::check_local(n).is_ok()),
+            ("IsToken", _) => !value.starts_with(' ') && !value.ends_with(' ') && !value.contains("  ") && !value.contains(['\t', '\n', '\r']),
             _ => { gaps.insert(format!("facet:{name}.{key}")); true }
         }
     })
@@ -477,18 +476,14 @@ fn check_value(kind: &str, validators: &[Value], value: &str, target: &str, gaps
 }
 
 fn check_attr(a: &Value, value: Option<&str>, target: &str, gaps: &mut BTreeSet<String>) -> Vec<String> {
-    let mut validators = arr(&a["Validators"]).iter().filter(|v| applicable(v, target));
-    let mut errors = Vec::new();
-    if value.is_none() {
-        if available(s(&a["Version"]), target) && validators.any(|v| {
-            s(&v["Name"]) == "RequiredValidator"
-                && !arr(&v["Arguments"]).iter().any(|arg| s(&arg["Name"]) == "IsRequired" && s(&arg["Value"]).eq_ignore_ascii_case("false"))
-        }) { errors.push("required".into()); }
-        return errors;
-    }
-    let value = value.unwrap();
-    if !available(s(&a["Version"]), target) { errors.push("version".into()); }
-    errors.extend(check_value(s(&a["Type"]), arr(&a["Validators"]), value, target, gaps));
+    let (validators, present) = (arr(&a["Validators"]), available(s(&a["Version"]), target));
+    let Some(value) = value else {
+        let optional = |v: &Value| arr(&v["Arguments"]).iter().any(|arg| s(&arg["Name"]) == "IsRequired" && s(&arg["Value"]).eq_ignore_ascii_case("false"));
+        let required = present && validators.iter().any(|v| applicable(v, target) && s(&v["Name"]) == "RequiredValidator" && !optional(v));
+        return if required { vec!["required".into()] } else { Vec::new() };
+    };
+    let mut errors = if present { Vec::new() } else { vec!["version".into()] };
+    errors.extend(check_value(s(&a["Type"]), validators, value, target, gaps));
     errors
 }
 
@@ -500,7 +495,7 @@ fn typed_descriptor(type_id: &str, property: &str) -> Result<&'static Value> {
 pub(crate) fn checked_attribute(a: &Value, property: &str, value: &str, writing: bool) -> Result<()> {
     let mut gaps = BTreeSet::new();
     let errors = check_attr(a, Some(value), "Microsoft365", &mut gaps);
-    if !errors.is_empty() { return Err(Error::Invalid(format!("{property}: {value:?}: {}", errors.join(", ")))); }
+    if !errors.is_empty() { return Err(invalid(format!("{property}: {value:?}: {}", errors.join(", ")))); }
     if writing && !gaps.is_empty() {
         return Err(Error::Unsupported(format!("Unchecked setter constraints: {}", gaps.into_iter().collect::<Vec<_>>().join(", "))));
     }
@@ -538,6 +533,7 @@ fn particle_occurs(p: &Value, target: &str) -> Option<(usize, usize)> {
         .map(|o| (o["Min"].as_u64().unwrap_or(0) as usize, o["Max"].as_u64().unwrap_or(0) as usize))
 }
 
+/// Every member of an `All` is an element that can appear once or not at all.
 enum Term { Element(&'static str), Sequence(Vec<Particle>), Choice(Vec<Particle>), Any(&'static str), All(Vec<Particle>), Unsupported(&'static str) }
 
 struct Particle { occurs: [Option<(usize, usize)>; 7], require_filter: bool, term: Term }
@@ -545,10 +541,17 @@ struct Particle { occurs: [Option<(usize, usize)>; 7], require_filter: bool, ter
 impl Particle {
     fn compile(p: &'static Value) -> Self {
         let items = || arr(&p["Items"]).iter().map(Self::compile).collect();
+        let optional = |item: &Self| matches!(item.term, Term::Element(_)) && item.occurs.iter().flatten().all(|&occurs| occurs == (0, 1));
         let term = if let Some(name) = p["Name"].as_str() { Term::Element(name) } else {
-            match s(&p["Kind"]) {
-                "Sequence" | "Group" => Term::Sequence(items()), "Choice" => Term::Choice(items()), "All" => Term::All(items()),
-                "Any" => Term::Any(s(&p["Namespace"])), other => Term::Unsupported(other)
+            match (s(&p["Kind"]), s(&p["Namespace"])) {
+                ("Sequence" | "Group", _) => Term::Sequence(items()),
+                ("Choice", _) => Term::Choice(items()),
+                ("All", _) => {
+                    let members: Vec<_> = items();
+                    if members.iter().all(optional) { Term::All(members) } else { Term::Unsupported("all-member") }
+                }
+                ("Any", namespace @ ("" | "##any" | "##local" | "##other" | "##targetNamespace")) => Term::Any(namespace),
+                (other, _) => Term::Unsupported(other),
             }
         };
         Self { occurs: std::array::from_fn(|i| particle_occurs(p, VERSIONS[i])), require_filter: p["RequireFilter"].as_bool().unwrap_or(false), term }
@@ -617,40 +620,25 @@ impl Matcher<'_> {
         reached
     }
 
+    /// The positions after a child whose type and namespace pass `fits`.
+    fn step(&self, starts: &Positions, fits: impl Fn(&str, &str) -> bool) -> Positions {
+        starts.iter().filter(|&&at| self.children.get(at).is_some_and(|(id, uri)| fits(id, uri))).map(|at| at + 1).collect()
+    }
     fn once(&mut self, term: &Term, starts: &Positions) -> Positions {
-        let ends = match term {
-            Term::Element(name) => starts.iter().filter(|&&at| self.children.get(at).is_some_and(|(id, _)| id == name)).map(|at| at + 1).collect(),
+        let (children, parent, target) = (self.children, self.parent_uri, self.target);
+        let ends: Positions = match term {
+            Term::Element(name) => self.step(starts, |id, _| id == *name),
+            Term::Any(namespace) => self.step(starts, |_, uri| match *namespace {
+                "##local" => uri.is_empty(), "##other" => uri.is_empty() || uri != parent, "##targetNamespace" => uri == parent, _ => true
+            }),
             Term::Sequence(items) => items.iter().fold(starts.clone(), |at, item| self.ends(item, &at)),
             Term::Choice(items) => items.iter().flat_map(|item| self.ends(item, starts)).collect(),
-            Term::Any(namespace) => {
-                let mut ends = Positions::new();
-                for &at in starts {
-                    let Some((_, uri)) = self.children.get(at) else { continue };
-                    let matches = match *namespace {
-                        "" | "##any" => true, "##local" => uri.is_empty(), "##other" => uri.is_empty() || *uri != self.parent_uri,
-                        "##targetNamespace" => *uri == self.parent_uri, other => { self.gaps.insert(format!("particle:namespace:{other}")); false }
-                    };
-                    if matches { ends.insert(at + 1); }
-                }
-                ends
-            }
-            Term::All(items) => {
-                let mut members = HashMap::new();
-                for item in items {
-                    let Some((min, max)) = item.occurs[self.target] else { continue; };
-                    if let Term::Element(name) = item.term { if min <= 1 && max == 1 { members.insert(name, min); continue; } }
-                    self.gaps.insert("particle:all-member".into());
-                }
-                let mut ends = Positions::new();
-                for &at in starts {
+            Term::All(members) => {
+                let member = |id: &str| members.iter().any(|m| m.occurs[target].is_some() && matches!(m.term, Term::Element(name) if name == id));
+                starts.iter().flat_map(|&at| {
                     let mut seen = HashSet::new();
-                    if members.values().all(|min| *min == 0) { ends.insert(at); }
-                    for (offset, (id, _)) in self.children[at..].iter().enumerate() {
-                        if !members.contains_key(id) || !seen.insert(*id) { break; }
-                        if members.iter().all(|(name, min)| *min == 0 || seen.contains(name)) { ends.insert(at + offset + 1); }
-                    }
-                }
-                ends
+                    at..=at + children[at..].iter().take_while(|(id, _)| member(id) && seen.insert(*id)).count()
+                }).collect()
             }
             Term::Unsupported(kind) => { self.gaps.insert(format!("particle:{kind}")); Positions::new() }
         };
@@ -665,11 +653,10 @@ pub(crate) fn ignorable(doc: &Document, id: usize, uri: &str) -> bool {
         .any(|a| a.attribute(MC, "Ignorable").is_some_and(|v| v.split_whitespace().any(|prefix| a.namespace(prefix) == Some(uri))))
 }
 pub(crate) fn namespace_available(uri: &str, target: &str) -> bool {
-    uri == MC || uri == "http://www.w3.org/XML/1998/namespace"
-        || schema_index().namespace_versions.get(uri).is_some_and(|version| Some(*version) <= rank(target))
+    uri == MC || uri == XML_NS || schema_index().namespace_versions.get(uri).is_some_and(|version| Some(*version) <= rank(target))
 }
 fn process_content(doc: &Document, id: usize) -> bool {
-    let name = &doc.node(id).unwrap().element().unwrap().name;
+    let name = &doc.element(id).unwrap().name;
     ancestors(doc, id).filter_map(Node::element).any(|a| {
         a.attribute(MC, "ProcessContent").is_some_and(|v| {
             v.split_whitespace().any(|q| {
@@ -681,7 +668,7 @@ fn process_content(doc: &Document, id: usize) -> bool {
 
 // SDK CompatibilityRuleAttributesValidator and AlternateContentValidator. Validation never rewrites the stored XML.
 fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
-    let e = doc.node(id).unwrap().element().unwrap();
+    let e = doc.element(id).unwrap();
     let provenance = json!({"source":"SDK CompatibilityRuleAttributesValidator / AlternateContentValidator"});
     let defined = |prefix: &str| e.namespace(prefix).filter(|uri| !uri.is_empty());
     for name in ["Ignorable", "MustUnderstand"] {
@@ -704,7 +691,7 @@ fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
     }
     let wrapper = e.name.uri == MC && ["AlternateContent", "Choice", "Fallback"].contains(&e.name.local.as_str());
     for a in &e.attributes {
-        let xml_space = a.name.uri == "http://www.w3.org/XML/1998/namespace" && ["lang", "space"].contains(&a.name.local.as_str());
+        let xml_space = a.name.uri == XML_NS && ["lang", "space"].contains(&a.name.local.as_str());
         if xml_space && (wrapper || e.attribute(MC, "ProcessContent").is_some_and(|v| !v.is_empty())) {
             issues.push(issue(
                 "mc-xml-attribute", "markup-compatibility", id, "no xml:lang/xml:space on MC or ProcessContent host", a.name.local.as_str(), &provenance));
@@ -724,8 +711,8 @@ fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
         let mut fallback = false;
         let mut valid = !branches.is_empty();
         for branch in branches {
-            let b = doc.node(branch).unwrap().element().unwrap();
-            match (b.name.uri.as_str(), b.name.local.as_str()) {
+            let b = doc.element(branch).unwrap();
+            match b.name.expanded() {
                 (MC, "Choice") => {
                     valid &= !fallback;
                     choices += 1;
@@ -751,24 +738,20 @@ pub(crate) fn effective(doc: &Document, id: usize, target: &str, skipped: &mut V
     for child in children(doc, id) {
         let n = doc.node(child).unwrap();
         let e = n.element().unwrap();
-        if e.name.uri == MC && e.name.local == "AlternateContent" {
+        if e.name.expanded() == (MC, "AlternateContent") {
             mc_validate(doc, child, issues);
             let branches = children(doc, child);
-            let selected = branches.iter().copied().find(|branch| {
-                let b = doc.node(*branch).unwrap().element().unwrap();
-                b.name.uri == MC && b.name.local == "Choice" && b.attribute("", "Requires")
-                        .is_some_and(|v| v.split_whitespace().all(|prefix| b.namespace(prefix).is_some_and(|uri| namespace_available(uri, target))))
-            }).or_else(|| {
-                branches.into_iter().find(|branch| {
-                    let b = doc.node(*branch).unwrap().element().unwrap();
-                    b.name.uri == MC && b.name.local == "Fallback"
-                })
-            });
+            let find = |fits: &dyn Fn(&Element) -> bool| branches.iter().copied().find(|&branch| fits(doc.element(branch).unwrap()));
+            let supported = |b: &Element| {
+                b.attribute("", "Requires")
+                    .is_some_and(|v| v.split_whitespace().all(|prefix| b.namespace(prefix).is_some_and(|uri| namespace_available(uri, target))))
+            };
+            let selected = find(&|b| b.name.expanded() == (MC, "Choice") && supported(b)).or_else(|| find(&|b| b.name.expanded() == (MC, "Fallback")));
             skipped.push(json!({"reason":"unselected-mc-branches","node":child,
-                "selected":selected.map(|branch| &doc.node(branch).unwrap().element().unwrap().name.local)}));
+                "selected":selected.map(|branch| &doc.element(branch).unwrap().name.local)}));
             if let Some(branch) = selected { result.extend(effective(doc, branch, target, skipped, issues)); }
         } else if ignorable(doc, child, &e.name.uri)
-            && !schema_index().element_versions.get(&(e.name.uri.as_str(), e.name.local.as_str())).is_some_and(|version| Some(*version) <= rank(target)) {
+            && !schema_index().element_versions.get(&e.name.expanded()).is_some_and(|version| Some(*version) <= rank(target)) {
                 if process_content(doc, child) { result.extend(effective(doc, child, target, skipped, issues)); }
                 else { skipped.push(json!({"reason":"ignorable-unknown","node":child})); }
             } else { result.push(child); }
@@ -776,163 +759,196 @@ pub(crate) fn effective(doc: &Document, id: usize, target: &str, skipped: &mut V
     result
 }
 
-fn path_nodes(doc: &Document, path: &str, target: &str) -> Vec<usize> {
-    let names: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+/// The elements whose innermost ancestors, themselves included, match `path`.
+fn path_nodes(doc: &Document, path: &[QName], target: &str) -> Vec<usize> {
     let mut result = Vec::new();
     let mut pending = vec![(doc.root, Vec::new())];
     while let Some((id, mut lineage)) = pending.pop() {
-        lineage.push(id);
-        if lineage.len() >= names.len() && lineage.iter().rev().zip(names.iter().rev()).all(|(id, name)| matches(doc.node(*id).unwrap(), name)) {
-            result.push(id);
-        }
-        if lineage.len() >= names.len() { lineage.remove(0); }
+        lineage.push(doc.element(id).unwrap().name.expanded());
+        if lineage.len() > path.len() { lineage.remove(0); }
+        if lineage == path { result.push(id); }
         for child in effective(doc, id, target, &mut Vec::new(), &mut Vec::new()) { pending.push((child, lineage.clone())); }
     }
     result
 }
-
-struct SemanticContext<'a> {
-    doc: &'a Document, dependencies: &'a HashMap<String, &'a Document>, relationships: Option<&'a HashMap<String, String>>, complete_dependencies: bool,
-    target: &'a str, duplicates: HashMap<String, BTreeSet<String>>, references: HashMap<&'static str, HashSet<String>>
+/// An attribute's value, or `None` when it is absent or empty.
+fn filled(e: &Element, (uri, local): QName) -> Option<&str> { e.attribute(uri, local).filter(|v| !v.is_empty()) }
+fn path_values<'a>(doc: &'a Document, path: &[QName], attr: QName, target: &str) -> impl Iterator<Item = String> + use<'a> {
+    path_nodes(doc, path, target).into_iter().filter_map(move |id| filled(doc.element(id).unwrap(), attr).map(str::to_owned))
 }
 
-fn semantic(rule: &'static Value, n: &Node, context: &mut SemanticContext<'_>, gaps: &mut BTreeSet<String>) -> Option<bool> {
-    let test = s(&rule["Test"]);
-    if !available(s(&rule["Version"]), context.target) { return Some(true); }
-    if let Some(rest) = test.strip_prefix("count(distinct-values(") {
-        let (query, repeated) = rest.split_once(")) = count(")?;
-        if repeated.strip_suffix(')') != Some(query) || !query.chars().all(|c| c.is_ascii_alphanumeric() || ":/_-@.".contains(c)) { return None; }
-        let (path, attr) = query.rsplit_once("/@")?;
-        let names: Vec<_> = path.trim_start_matches('/').split('/').collect();
-        // Contextual element types and ancestor-scoped constraints need their own SDK interpretation.
-        if names.len() == 1 && resolve(n, None).is_none() || names.len() > 1 && !matches(context.doc.node(context.doc.root).unwrap(), names[0]) { return None; }
-        let Some(value) = attribute(n, attr).filter(|v| !v.is_empty()) else { return Some(true); };
-        let duplicates = context.duplicates.entry(test.to_owned()).or_insert_with(|| {
-            let mut seen = BTreeSet::new();
-            let mut duplicates = BTreeSet::new();
-            for id in path_nodes(context.doc, path, context.target) {
-                if let Some(value) = attribute(context.doc.node(id).unwrap(), attr).filter(|v| !v.is_empty()) {
-                    if !seen.insert(value.to_owned()) { duplicates.insert(value.to_owned()); }
+struct Rule { number: usize, source: &'static Value, check: Option<Check> }
+/// The forms of SDK Schematron test that we evaluate.
+enum Check {
+    /// The elements at `path` have distinct values of `attr`.
+    Unique { path: Vec<QName>, attr: QName },
+    /// `attr` holds the ID of a relationship of this type.
+    Relationship { attr: QName, kind: &'static str },
+    /// An element at `path` in `part` has the value of `attr` as its `key`.
+    Reference { part: &'static str, path: Vec<QName>, key: QName, attr: QName },
+}
+impl Check {
+    fn compile(test: &'static str) -> Option<Self> {
+        let names = |path: &'static str| path.split('/').filter(|p| !p.is_empty()).map(expanded).collect();
+        if let Some(rest) = test.strip_prefix("count(distinct-values(") {
+            let (query, repeated) = rest.split_once(")) = count(")?;
+            if repeated.strip_suffix(')') != Some(query) || !query.chars().all(|c| c.is_ascii_alphanumeric() || ":/_-@.".contains(c)) { return None; }
+            let (path, attr) = query.rsplit_once("/@")?;
+            return Some(Self::Unique { path: names(path), attr: expanded(attr) });
+        }
+        if let Some(rest) = test.strip_prefix("document(rels)//r:Relationship[@Id = current()/@") {
+            let (attr, kind) = rest.split_once("]/@Type = '")?;
+            return Some(Self::Relationship { attr: expanded(attr), kind: kind.strip_suffix('\'')? });
+        }
+        // The cross-part lookup grammar, not individual Word reference IDs.
+        let (part, rest) = test.strip_prefix("Index-of(document('Part:")?.split_once("')//")?;
+        let (path, rest) = rest.split_once("/@")?;
+        let (key, attr) = rest.trim_end_matches(')').split_once(", @")?;
+        Some(Self::Reference { part, path: names(path), key: expanded(key), attr: expanded(attr) })
+    }
+}
+/// The parts that cross-part rules look in, as paths from the part being checked.
+pub(crate) fn reference_parts() -> HashSet<&'static str> {
+    schema_index().semantics.values().flatten().filter_map(|rule| if let Some(Check::Reference { part, .. }) = &rule.check { Some(*part) } else { None })
+        .collect()
+}
+
+/// Validates one document. Each set of values that semantic rules compare is read once.
+struct Analyzer<'a> {
+    doc: &'a Document, target: &'a str, dependencies: &'a HashMap<String, &'a Document>, relationships: Option<&'a HashMap<String, String>>,
+    complete_dependencies: bool, duplicates: HashMap<&'static str, HashSet<String>>, references: HashMap<&'static str, HashSet<String>>, report: Report
+}
+impl Analyzer<'_> {
+    fn gap(&mut self, gap: String) { self.report.gaps.insert(gap); }
+    fn issue(&mut self, rule: &str, node: usize, expected: impl Into<Value>, actual: impl Into<Value>, t: &Value) {
+        self.report.issues.push(issue(rule, "schema", node, expected, actual, &t["source"]));
+    }
+    fn check_attributes(&mut self, id: usize, type_id: &str, t: &Value) -> Result<()> {
+        let (doc, target) = (self.doc, self.target);
+        let (e, declared) = (doc.element(id)?, arr(&t["attributes"]));
+        for a in declared {
+            let (uri, local) = expanded(s(&a["QName"]));
+            if !available(s(&a["Version"]), target) && ignorable(doc, id, uri) { continue; }
+            let value = e.attribute(uri, local);
+            for error in check_attr(a, value, target, &mut self.report.gaps) { self.issue(&format!("attribute-{error}"), id, a.clone(), json!(value), t); }
+        }
+        for a in &e.attributes {
+            let (uri, local) = a.name.expanded();
+            if uri == MC {
+                if !["Ignorable", "MustUnderstand", "PreserveElements", "PreserveAttributes", "ProcessContent"].contains(&local) {
+                    self.gap(format!("mc:{local}"));
+                }
+            } else if uri != XML_NS && !ignorable(doc, id, uri) && !declared.iter().any(|v| expanded(s(&v["QName"])) == (uri, local)) {
+                if t["unresolved_base"].is_null() { self.issue("undeclared-attribute", id, "declared attribute", json!([uri, local]), t); }
+                else { self.gap(format!("undeclared-attribute:{type_id}:{{{uri}}}{local}")); }
+            }
+        }
+        Ok(())
+    }
+    /// Check `children` against the type's content model. `types` are their types, `None` for a child the model doesn't know.
+    fn check_children(&mut self, id: usize, type_id: &str, t: &Value, children: &[usize], types: &[Option<&str>]) -> Result<()> {
+        let doc = self.doc;
+        let name = |at: usize| json!(children.get(at).map(|&c| doc.live(c).element().unwrap().name.expanded()));
+        if let Some(particle) = schema_index().particles.get(type_id) {
+            let slots: Vec<_> = children.iter().zip(types).map(|(&c, t)| Ok((t.unwrap_or(""), doc.element(c)?.name.uri.as_str()))).collect::<Result<_>>()?;
+            let parent_uri = &doc.element(id)?.name.uri;
+            let mut matcher = Matcher { children: &slots, parent_uri, target: rank(self.target).unwrap() as usize, gaps: BTreeSet::new(), furthest: 0 };
+            let accepted = matcher.ends(particle, &Positions::from([0])).contains(&children.len());
+            if !accepted && matcher.gaps.is_empty() {
+                let at = matcher.furthest;
+                self.issue("child-particle", *children.get(at).unwrap_or(&id), t["particle"].clone(), name(at), t);
+            }
+            self.report.gaps.extend(matcher.gaps);
+        } else if !children.is_empty() {
+            if t["is_leaf"] == true && t["unresolved_base"].is_null() { self.issue("leaf-child", children[0], "no element children", name(0), t); }
+            else { self.gap(format!("missing-content-model:{type_id}")); }
+        }
+        Ok(())
+    }
+    fn check_text(&mut self, id: usize, t: &Value) -> Result<()> {
+        let text = self.doc.text(id)?;
+        for error in check_value("StringValue", arr(&t["validators"]), &text, self.target, &mut self.report.gaps) {
+            self.issue(&format!("element-{error}"), id, t["validators"].clone(), text.as_str(), t);
+        }
+        if t["is_text"] != true && !text.trim().is_empty() { self.issue("element-only-content", id, "no non-whitespace character data", text, t); }
+        Ok(())
+    }
+    /// Whether `n` satisfies `rule`, or `None` when we cannot tell.
+    fn satisfies(&mut self, rule: &Rule, n: &Node) -> Option<bool> {
+        let test = s(&rule.source["Test"]);
+        if !available(s(&rule.source["Version"]), self.target) { return Some(true); }
+        let (doc, target, e) = (self.doc, self.target, n.element()?);
+        match rule.check.as_ref()? {
+            Check::Unique { path, attr } => {
+                // Contextual element types and ancestor-scoped constraints need their own SDK interpretation.
+                let global = if path.len() == 1 { resolve(n, None).is_some() } else { doc.element(doc.root).unwrap().name.expanded() == path[0] };
+                if !global { return None; }
+                let Some(value) = filled(e, *attr) else { return Some(true) };
+                let duplicates = self.duplicates.entry(test).or_insert_with(|| {
+                    let mut seen = HashSet::new();
+                    path_values(doc, path, *attr, target).filter(|value| !seen.insert(value.clone())).collect()
+                });
+                Some(!duplicates.remove(value)) // Report once per repeated value, as the SDK does.
+            }
+            Check::Relationship { attr, kind } => {
+                let Some(value) = filled(e, *attr) else { return Some(true) };
+                let Some(relationships) = self.relationships else { self.gap("relationships".into()); return None; };
+                Some(relationships.get(value).is_some_and(|actual| actual == kind))
+            }
+            Check::Reference { part, path, key, attr } => {
+                let Some(value) = filled(e, *attr) else { return Some(true) };
+                let Some(doc) = self.dependencies.get(*part) else {
+                    if self.complete_dependencies { return Some(false); }
+                    self.gap(format!("dependency:{part}"));
+                    return None;
+                };
+                Some(self.references.entry(test).or_insert_with(|| path_values(doc, path, *key, target).collect()).contains(value))
+            }
+        }
+    }
+    fn run(mut self) -> Result<Report> {
+        let (doc, target) = (self.doc, self.target);
+        let mut active = vec![(doc.root, resolve(doc.node(doc.root)?, None))];
+        while let Some((id, type_id)) = active.pop() {
+            mc_validate(doc, id, &mut self.report.issues);
+            let children = effective(doc, id, target, &mut self.report.skipped, &mut self.report.issues);
+            let types: Vec<_> = children.iter().map(|&c| resolve(doc.live(c), type_id)).collect();
+            // A type with a wildcard accepts children it doesn't name, which then have their own root types.
+            let wildcard = type_id.and_then(|id| schema_index().particles.get(id)).is_some_and(Particle::has_any);
+            active.extend(children.iter().zip(&types).map(|(&c, &t)| (c, t.or_else(|| if wildcard { resolve(doc.live(c), None) } else { None }))));
+            let name = doc.element(id)?.name.expanded();
+            let Some(type_id) = type_id else { self.gap(format!("untyped:{{{}}}{}", name.0, name.1)); continue; };
+            let t = &schema()["types"][type_id];
+            self.report.nodes += 1;
+            if !t["unresolved_base"].is_null() { self.gap(format!("source-base:{type_id}:{}", s(&t["unresolved_base"]))); }
+            if !available(s(&t["version"]), target) { self.issue("element-version", id, s(&t["version"]), target, t); }
+            self.check_attributes(id, type_id, t)?;
+            self.check_children(id, type_id, t, &children, &types)?;
+            self.check_text(id, t)?;
+            for rule in schema_index().semantics.get(&name).into_iter().flatten() {
+                let Some(valid) = self.satisfies(rule, doc.node(id)?) else { self.gap(format!("semantic:sdk-schematron-{}", rule.number)); continue; };
+                self.report.semantic_checks += 1;
+                if !valid {
+                    let name = format!("sdk-schematron-{}", rule.number);
+                    self.report.issues.push(issue(&name, "semantic", id, s(&rule.source["Test"]), "constraint not satisfied", rule.source));
                 }
             }
-            duplicates
-        });
-        return Some(!duplicates.remove(value)); // Report once per repeated value, as the SDK does.
+        }
+        Ok(self.report)
     }
-    if let Some(rest) = test.strip_prefix("document(rels)//r:Relationship[@Id = current()/@") {
-        let (attr, expected) = rest.split_once("]/@Type = '")?;
-        let expected = expected.strip_suffix('\'')?;
-        let Some(value) = attribute(n, attr).filter(|v| !v.is_empty()) else { return Some(true); };
-        let Some(relationships) = context.relationships else { gaps.insert("relationships".into()); return None; };
-        return Some(relationships.get(value).is_some_and(|actual| actual == expected));
-    }
-    // Recognize the imported cross-part lookup grammar, not individual Word reference IDs.
-    let rest = test.strip_prefix("Index-of(document('Part:")?;
-    let Some((part, rest)) = rest.split_once("')//") else { return None; };
-    let Some((path, rest)) = rest.split_once("/@") else { return None; };
-    let Some((dest, source)) = rest.trim_end_matches(')').split_once(", @") else { return None; };
-    let Some(value) = attribute(n, source).filter(|v| !v.is_empty()) else { return Some(true); };
-    let Some(doc) = context.dependencies.get(part) else {
-        if context.complete_dependencies { return Some(false); }
-        gaps.insert(format!("dependency:{part}"));
-        return None;
-    };
-    let values = context.references.entry(test).or_insert_with(|| {
-        path_nodes(doc, path, context.target).into_iter().filter_map(|id| attribute(doc.node(id).unwrap(), dest).filter(|v| !v.is_empty()).map(str::to_owned))
-            .collect()
-    });
-    Some(values.contains(value))
 }
 
 pub fn analyze_document(
     doc: &Document, target: &str, dependencies: &HashMap<String, &Document>, relationships: Option<&HashMap<String, String>>, complete_dependencies: bool
-) -> Result<Value> {
+) -> Result<Report> {
     check_target(target)?;
-    let mut issues = Vec::new();
-    let mut gaps = BTreeSet::new();
-    let mut skipped = Vec::new();
-    let mut semantic_context =
-        SemanticContext { doc, dependencies, relationships, complete_dependencies, target, duplicates: HashMap::new(), references: HashMap::new() };
-    let mut active = vec![(doc.root, resolve(doc.node(doc.root)?, None))];
-    let mut checked = 0;
-    let mut semantic_checked = 0;
-    while let Some((index, id)) = active.pop() {
-        let n = doc.node(index)?;
-        let e = n.element().unwrap();
-        mc_validate(doc, index, &mut issues);
-        let children = effective(doc, index, target, &mut skipped, &mut issues);
-        let child_types: Vec<_> = children.iter().map(|c| resolve(doc.node(*c).unwrap(), id.as_deref())).collect();
-        let any_parent = id.and_then(|id| schema_index().particles.get(id)).is_some_and(Particle::has_any);
-        active.extend(children.iter().zip(&child_types).map(|(&c, &t)| (c, t.or_else(|| any_parent.then(|| resolve(doc.node(c).unwrap(), None)).flatten()))));
-        let Some(id) = id else { gaps.insert(format!("untyped:{{{}}}{}", e.name.uri, e.name.local)); continue; };
-        let t = &schema()["types"][&id];
-        checked += 1;
-        if !t["unresolved_base"].is_null() { gaps.insert(format!("source-base:{id}:{}", s(&t["unresolved_base"]))); }
-        if !available(s(&t["version"]), target) { issues.push(issue("element-version", "schema", index, s(&t["version"]), target, &t["source"])); }
-        for a in arr(&t["attributes"]) {
-            if !available(s(&a["Version"]), target) && ignorable(doc, index, expanded(s(&a["QName"])).0) { continue; }
-            let value = attribute(n, s(&a["QName"]));
-            for error in check_attr(a, value, target, &mut gaps) {
-                issues.push(issue(&format!("attribute-{error}"), "schema", index, a.clone(), json!(value), &t["source"]));
-            }
-        }
-        for a in &e.attributes {
-            if a.name.uri == MC {
-                if !["Ignorable", "MustUnderstand", "PreserveElements", "PreserveAttributes", "ProcessContent"].contains(&a.name.local.as_str()) {
-                    gaps.insert(format!("mc:{}", a.name.local));
-                }
-                continue;
-            }
-            if a.name.uri == "http://www.w3.org/XML/1998/namespace" || ignorable(doc, index, &a.name.uri) { continue; }
-            if !arr(&t["attributes"]).iter().any(|v| expanded(s(&v["QName"])) == (a.name.uri.as_str(), a.name.local.as_str())) {
-                if !t["unresolved_base"].is_null() { gaps.insert(format!("undeclared-attribute:{id}:{{{}}}{}", a.name.uri, a.name.local)); } else {
-                    issues.push(issue("undeclared-attribute", "schema", index, "declared attribute", json!([a.name.uri, a.name.local]), &t["source"]));
-                }
-            }
-        }
-        let name = |i: usize| children.get(i).map(|&c| &doc.node(c).unwrap().element().unwrap().name).map(|n| json!([n.uri, n.local]));
-        if let Some(p) = schema_index().particles.get(id) {
-            let matching_children: Vec<_> = children.iter().zip(&child_types)
-                .map(|(c, t)| (t.as_deref().unwrap_or(""), doc.node(*c).unwrap().element().unwrap().name.uri.as_str())).collect();
-            let mut matcher =
-                Matcher { children: &matching_children, parent_uri: &e.name.uri, target: rank(target).unwrap() as usize, gaps: BTreeSet::new(), furthest: 0 };
-            let accepted = matcher.ends(p, &Positions::from([0])).contains(&children.len());
-            if !accepted && matcher.gaps.is_empty() {
-                let at = matcher.furthest;
-                issues.push(issue("child-particle", "schema", *children.get(at).unwrap_or(&index), t["particle"].clone(), name(at), &t["source"]));
-            }
-            gaps.extend(matcher.gaps);
-        } else if !children.is_empty() {
-            if t["is_leaf"].as_bool().unwrap_or(false) && t["unresolved_base"].is_null() {
-                issues.push(issue("leaf-child", "schema", children[0], "no element children", name(0), &t["source"]));
-            } else { gaps.insert(format!("missing-content-model:{id}")); }
-        }
-        let text: String = n.children.iter().filter_map(|id| match &doc.node(*id).unwrap().kind { NodeKind::Text(t) => Some(t.as_str()), _ => None }).collect();
-        for error in check_value("StringValue", arr(&t["validators"]), &text, target, &mut gaps) {
-            issues.push(issue(&format!("element-{error}"), "schema", index, t["validators"].clone(), text.as_str(), &t["source"]));
-        }
-        if !t["is_text"].as_bool().unwrap_or(false) && !text.trim().is_empty() {
-            issues.push(issue("element-only-content", "schema", index, "no non-whitespace character data", text, &t["source"]));
-        }
-        for &(i, rule) in schema_index().semantics.get(&(e.name.uri.as_str(), e.name.local.as_str())).into_iter().flatten() {
-            match semantic(rule, n, &mut semantic_context, &mut gaps) {
-                Some(valid) => {
-                    semantic_checked += 1;
-                    if !valid {
-                        issues.push(issue(&format!("sdk-schematron-{i}"), "semantic", index, s(&rule["Test"]), "constraint not satisfied", rule));
-                    }
-                }
-                None => { gaps.insert(format!("semantic:sdk-schematron-{i}")); }
-            }
-        }
-    }
-    Ok(json!({"issues":issues,"target":target,"source":schema()["source"],"coverage":{"schema_nodes_checked":checked,
-        "semantic_checks":semantic_checked,"gaps":gaps,"skipped_regions":skipped,"complete":false}}))
+    Analyzer { doc, target, dependencies, relationships, complete_dependencies, duplicates: HashMap::new(), references: HashMap::new(),
+        report: Report::default() }.run()
 }
 
 pub fn analyze_tree(
     xml: &Xml, target: &str, dependencies: &HashMap<String, Xml>, relationships: Option<&HashMap<String, String>>, complete_dependencies: bool
-) -> Result<Value> {
+) -> Result<Report> {
     let doc = xml.read()?;
     let guards = dependencies.iter().map(|(name, xml)| Ok((name, xml.read()?))).collect::<Result<Vec<_>>>()?;
     let deps = guards.iter().map(|(name, doc)| ((*name).clone(), &**doc)).collect();
@@ -945,5 +961,5 @@ pub fn analyze(
     py: Python<'_>, xml: &Xml, target: &str, dependencies: Option<HashMap<String, PyRef<'_, Xml>>>, relationships: Option<HashMap<String, String>>,
     complete_dependencies: bool) -> Result<String> {
     let deps = dependencies.unwrap_or_default().into_iter().map(|(name, xml)| (name, (*xml).clone())).collect();
-    py.detach(|| analyze_tree(xml, target, &deps, relationships.as_ref(), complete_dependencies).map(|report| report.to_string()))
+    py.detach(|| analyze_tree(xml, target, &deps, relationships.as_ref(), complete_dependencies).map(|report| report.json(target).to_string()))
 }

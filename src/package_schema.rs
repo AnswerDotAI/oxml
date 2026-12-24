@@ -1,19 +1,19 @@
 //! Imported part declarations: discovery, creation, stories and package validation.
-use crate::error::{Error, Result};
+use crate::definitions::children;
+use crate::error::{invalid, unsupported, Result};
 use crate::package::{Package, PackageData, Part, Relationship};
-use crate::schema::{analyze_tree, arr, available, check_target, expanded, prefix_of, s, schema};
-use crate::xml::{Document, Element, Name};
+use crate::schema::{analyze_tree, arr, available, check_target, expanded, prefix_of, reference_parts, s, schema, Report};
+use crate::xml::{Document, Element, Xml};
 use pyo3::prelude::*;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 fn part(name: Option<&str>) -> &'static Value { &schema()["parts"][name.unwrap_or("")] }
-type PartRules = HashMap<&'static str, (&'static Value, &'static Value)>;
+type PartRules = BTreeMap<&'static str, (&'static Value, &'static Value)>;
+type RootName = (&'static str, &'static str);
 #[derive(Default)]
-struct PartIndex {
-    roots: HashMap<&'static str, Option<(&'static str, &'static str)>>, rules: HashMap<&'static str, PartRules>, empty: PartRules, paths: HashSet<&'static str>
-}
+struct PartIndex { roots: HashMap<&'static str, Option<RootName>>, rules: HashMap<&'static str, PartRules>, empty: PartRules }
 fn part_index() -> &'static PartIndex {
     static INDEX: OnceLock<PartIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
@@ -25,7 +25,7 @@ fn part_index() -> &'static PartIndex {
         }
         for (name, info) in schema()["parts"].as_object().unwrap() {
             let local = s(&info["RootElement"]);
-            let root = if let Some(root) = info["Root"].as_str() { Some((s(&schema()["namespaces"][root.split(':').next().unwrap_or("")]), local)) }
+            let root = if let Some(root) = info["Root"].as_str() { Some((expanded(root).0, local)) }
             else { roots.get(local).filter(|names| names.len() == 1).and_then(|names| names.iter().next().copied()) };
             index.roots.insert(name, root);
             index.rules.insert(name, arr(&info["Children"]).iter().filter_map(|rule| {
@@ -33,88 +33,86 @@ fn part_index() -> &'static PartIndex {
                 info["RelationshipType"].as_str().map(|kind| (kind, (rule, info)))
             }).collect());
         }
-        index.paths =
-            arr(&schema()["semantics"]).iter().filter_map(|r| s(&r["Test"]).split_once("document('Part:")?.1.split_once("')").map(|(path, _)| path)).collect();
         index
     })
 }
 fn rules(name: Option<&str>) -> &'static PartRules { part_index().rules.get(name.unwrap_or("")).unwrap_or(&part_index().empty) }
-pub fn part_root(name: &str) -> Result<(&'static str, &'static str)> {
-    part_index().roots.get(name).copied().flatten().ok_or_else(|| Error::Unsupported(format!("No unambiguous XML root descriptor for {name}")))
+pub fn part_root(name: &str) -> Result<RootName> {
+    part_index().roots.get(name).copied().flatten().ok_or_else(|| unsupported(format!("No unambiguous XML root descriptor for {name}")))
 }
 
-pub fn declared_uri(package: &mut PackageData, name: &str, create: bool) -> Result<Option<String>> {
+/// The one part that `source` relates to as the declared part `name`, with its checked XML. `create` adds a missing part.
+pub(crate) fn related_part(package: &mut PackageData, source: &str, name: &str, root: Result<RootName>, create: bool) -> Result<Option<(String, Xml)>> {
     let info = part(Some(name));
-    if info.is_null() { return Err(Error::Invalid(format!("Unknown declared part {name}"))); }
-    let main = package.main_part().to_string();
-    let mut relations = package.relationships(&main)?.into_iter().filter(|r| r.kind == s(&info["RelationshipType"]));
+    let mut relations = package.relationships(source)?.into_iter().filter(|r| r.kind == s(&info["RelationshipType"]));
     let relation = relations.next();
-    if relations.next().is_some() { return Err(Error::Invalid(format!("Ambiguous {name} relationship"))); }
+    if relations.next().is_some() { return Err(invalid(format!("Ambiguous {name} relationship"))); }
     if relation.is_none() && !create { return Ok(None); }
-    let expected = part_root(name)?;
-    let uri = if let Some(relation) = relation {
-        if relation.mode != "Internal" { return Err(Error::Invalid(format!("{name} must be an internal part"))); }
-        package.relationship_target(&main, &relation.target)?
-    } else { create_declared(package, &main, info, expected)? };
+    let root = root?;
+    let uri = match relation {
+        Some(relation) if relation.mode != "Internal" => return Err(invalid(format!("{name} must be an internal part"))),
+        Some(relation) => package.relationship_target(source, &relation.target)?, None => create_part(package, source, info, root)?
+    };
     let xml = package.load_xml(&uri)?;
-    let doc = xml.read()?;
-    let actual = &doc.node(doc.root)?.element().unwrap().name;
-    if package.content_type(&uri)? != s(&info["ContentType"]) || (actual.uri.as_str(), actual.local.as_str()) != expected {
-        return Err(Error::Invalid(format!("Unexpected {name} part structure")));
-    }
-    Ok(Some(uri))
+    let expected = { let doc = xml.read()?; doc.element(doc.root)?.name.expanded() == root };
+    if !expected || package.content_type(&uri)? != s(&info["ContentType"]) { return Err(invalid(format!("Unexpected {name} part structure"))); }
+    Ok(Some((uri, xml)))
+}
+/// The main document's one part of this declared kind.
+pub fn declared(package: &mut PackageData, name: &str, create: bool) -> Result<Option<(String, Xml)>> {
+    if part(Some(name)).is_null() { return Err(invalid(format!("Unknown declared part {name}"))); }
+    let main = package.main_part().to_string();
+    related_part(package, &main, name, part_root(name), create)
 }
 
-struct RelatedPart { relationship: Relationship, uri: Option<String>, name: Option<&'static str> }
+/// `uri` is the internal target, unless `unresolved` says why it has none.
+struct RelatedPart { relationship: Relationship, uri: Option<String>, unresolved: Option<String>, name: Option<&'static str> }
 impl RelatedPart {
     fn value(&self) -> Value {
         let r = &self.relationship;
         json!({"id":r.id,"type":r.kind,"target":r.target,"target_mode":r.mode,"part_uri":self.uri,"part_name":self.name})
     }
 }
-struct Entry { uri: String, name: Option<&'static str>, relationships: Vec<RelatedPart>, errors: Vec<Value> }
+/// A reachable part, with why its relationships are `unreadable` if they are.
+struct Entry { uri: String, name: Option<&'static str>, relationships: Vec<RelatedPart>, unreadable: Option<String> }
 
+/// The declared part a relationship points to when its rules don't say: the only one with this relationship and content type.
+fn guess_part(kind: &str, content_type: &str) -> Option<&'static str> {
+    let mut candidates =
+        schema()["parts"].as_object().unwrap().iter().filter(|(_, info)| s(&info["RelationshipType"]) == kind && s(&info["ContentType"]) == content_type);
+    let candidate = candidates.next();
+    if candidates.next().is_some() { None } else { candidate.map(|(name, _)| name.as_str()) }
+}
 fn related_parts(package: &mut PackageData) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
     let mut pending = VecDeque::from([("/".to_string(), Some("WordprocessingDocument"))]);
     while let Some((uri, name)) = pending.pop_front() {
         if !visited.insert(uri.clone()) { continue; }
-        let mut entry = Entry { uri, name, relationships: Vec::new(), errors: Vec::new() };
-        let relationships = match package.relationships(&entry.uri) {
-            Ok(relationships) => relationships,
-            Err(error) => {
-                entry.errors.push(json!({"part_uri":entry.uri,"error":error.to_string()}));
-                entries.push(entry);
-                continue;
-            }
-        };
-        let rules = rules(name);
+        let mut entry = Entry { uri, name, relationships: Vec::new(), unreadable: None };
+        let relationships = package.relationships(&entry.uri).unwrap_or_else(|error| {
+            entry.unreadable = Some(error.to_string());
+            Vec::new()
+        });
         for mut relationship in relationships {
             const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
             if let Some(suffix) = relationship.kind.strip_prefix(STRICT) {
                 relationship.kind = format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{suffix}");
             }
-            let mut rel = RelatedPart { name: rules.get(relationship.kind.as_str()).and_then(|(_, info)| info["Name"].as_str()), relationship, uri: None };
-            if rel.relationship.mode != "External" {
-                match package.relationship_target(&entry.uri, &rel.relationship.target) {
-                    Ok(uri) => {
-                        if uri == package.main_part() { rel.name = Some("MainDocumentPart"); }
-                        if rel.name.is_none() {
-                            let content_type = package.content_type(&uri)?;
-                            let mut candidates = schema()["parts"].as_object().unwrap().iter()
-                                .filter(|(_, info)| s(&info["RelationshipType"]) == rel.relationship.kind && s(&info["ContentType"]) == content_type);
-                            let candidate = candidates.next();
-                            if candidates.next().is_none() { rel.name = candidate.map(|(name, _)| name.as_str()); }
-                        }
-                        pending.push_back((uri.clone(), rel.name));
-                        rel.uri = Some(uri);
+            let mut name = rules(name).get(relationship.kind.as_str()).and_then(|(_, info)| info["Name"].as_str());
+            let (mut uri, mut unresolved) = (None, None);
+            if relationship.mode != "External" {
+                match package.relationship_target(&entry.uri, &relationship.target) {
+                    Ok(target) => {
+                        if target == package.main_part() { name = Some("MainDocumentPart"); }
+                        if name.is_none() { name = guess_part(&relationship.kind, &package.content_type(&target)?); }
+                        pending.push_back((target.clone(), name));
+                        uri = Some(target);
                     }
-                    Err(error) => entry.errors.push(json!({"part_uri":entry.uri,"relationship_id":rel.relationship.id,
-                        "target":rel.relationship.target,"error":error.to_string()})),
+                    Err(error) => unresolved = Some(error.to_string()),
                 }
             }
-            entry.relationships.push(rel);
+            entry.relationships.push(RelatedPart { relationship, uri, unresolved, name });
         }
         entries.push(entry);
     }
@@ -131,26 +129,17 @@ fn story_container(name: Option<&str>) -> Option<Option<&'static str>> {
 pub fn story_nodes(package: &mut PackageData) -> Result<Vec<(String, usize)>> {
     let mut stories = Vec::new();
     for entry in related_parts(package)? {
-        if entry.errors.iter().any(|e| e["relationship_id"].is_null()) { return Err(Error::Invalid(format!("Cannot read relationships from {}", entry.uri))); }
+        if entry.unreadable.is_some() { return Err(invalid(format!("Cannot read relationships from {}", entry.uri))); }
         if let Some(rel) = entry.relationships.iter().find(|r| story_container(r.name).is_some() && r.uri.is_none()) {
-            return Err(Error::Invalid(format!("Cannot read story target {} from {}", rel.relationship.target, entry.uri)));
+            return Err(invalid(format!("Cannot read story target {} from {}", rel.relationship.target, entry.uri)));
         }
         let Some(container) = story_container(entry.name) else { continue; };
         let xml = package.load_xml(&entry.uri)?;
         let doc = xml.read()?;
-        if let Some(local) = container {
-            let word = s(&schema()["namespaces"]["w"]);
-            for &id in &doc.node(doc.root)?.children {
-                if doc.node(id)?.element().is_some_and(|e| e.name.uri == word && e.name.local == local) { stories.push((entry.uri.clone(), id)); }
-            }
-        } else { stories.push((entry.uri, doc.root)); }
+        if let Some(local) = container { stories.extend(children(&doc, doc.root, local)?.map(|id| (entry.uri.clone(), id))); }
+        else { stories.push((entry.uri, doc.root)); }
     }
     Ok(stories)
-}
-
-fn package_issue(entry: &Entry, target: &str, rule: &str, expected: impl Into<Value>, actual: impl Into<Value>) -> Value {
-    json!({"rule_id":rule,"category":"package","severity":"error","node":null,"part_uri":entry.uri,"target":target,
-        "expected":expected.into(),"actual":actual.into(),"rule_provenance":{"path":format!("data/parts/{}.json", entry.name.unwrap_or("None"))}})
 }
 
 fn dependency<'a>(entries: &'a [Entry], mut uri: &'a str, path: &str) -> Option<&'a str> {
@@ -165,119 +154,108 @@ fn dependency<'a>(entries: &'a [Entry], mut uri: &'a str, path: &str) -> Option<
     Some(uri)
 }
 
-pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
-    check_target(target)?;
-    let entries = related_parts(package)?;
-    let mut issues = Vec::new();
-    let mut incomplete = Vec::new();
-    let mut gaps = BTreeSet::new();
-    let mut invalid_parts = HashSet::new();
-    for entry in &entries {
-        let rules = rules(entry.name);
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for error in &entry.errors {
-            incomplete.push(error.clone());
-            issues.push(package_issue(
-                entry, target, if error["target"].is_null() { "relationship-xml" } else { "relationship-target" }, "readable internal relationships",
-                error.clone()));
-        }
+struct Validation<'a> { target: &'a str, report: Report, incomplete: Vec<Value>, invalid_parts: HashSet<String> }
+impl Validation<'_> {
+    fn issue(&mut self, entry: &Entry, rule: &str, expected: impl Into<Value>, actual: impl Into<Value>) {
+        self.report.issues.push(json!({"rule_id":rule,"category":"package","severity":"error","node":null,"part_uri":entry.uri,"target":self.target,
+            "expected":expected.into(),"actual":actual.into(),"rule_provenance":{"path":format!("data/parts/{}.json", entry.name.unwrap_or("None"))}}));
+    }
+    fn gap(&mut self, entry: &Entry, kind: &str) { self.report.gaps.insert(format!("{kind}:{}", entry.uri)); }
+    fn unread(&mut self, entry: &Entry, rule: &str, detail: Value) {
+        self.incomplete.push(detail.clone());
+        self.issue(entry, rule, "readable internal relationships", detail);
+    }
+    /// Check which parts `entry` relates to, how many of each kind, and their content types.
+    fn check_relationships(&mut self, package: &mut PackageData, entry: &Entry) -> Result<()> {
+        if let Some(error) = &entry.unreadable { self.unread(entry, "relationship-xml", json!({"part_uri":entry.uri,"error":error})); }
         for rel in &entry.relationships {
-            let Some(uri) = &rel.uri else { continue; };
-            let kind = rel.relationship.kind.as_str();
-            let Some(&(rule, info)) = rules.get(kind) else {
-                if entry.name.is_some()
-                    && schema()["parts"].as_object().unwrap().values().any(|i| s(&i["RelationshipType"]) == kind && available(s(&i["Version"]), target)) {
-                        issues.push(package_issue(entry, target, "part-not-allowed", format!("a permitted {} relationship", entry.name.unwrap()), rel.value()));
-                    }
+            let (relationship, Some(error)) = (&rel.relationship, &rel.unresolved) else { continue };
+            self.unread(
+                entry, "relationship-target", json!({"part_uri":entry.uri,"relationship_id":relationship.id,"target":relationship.target,"error":error}));
+        }
+        let rules = rules(entry.name);
+        for rel in &entry.relationships {
+            let (kind, Some(uri)) = (rel.relationship.kind.as_str(), &rel.uri) else { continue };
+            let Some((rule, info)) = rules.get(kind) else {
+                let known =
+                    schema()["parts"].as_object().unwrap().values().any(|i| s(&i["RelationshipType"]) == kind && available(s(&i["Version"]), self.target));
+                if let Some(name) = entry.name.filter(|_| known) {
+                    self.issue(entry, "part-not-allowed", format!("a permitted {name} relationship"), rel.value());
+                }
                 continue;
             };
-            if !available(s(&info["Version"]), target) { continue; }
-            *counts.entry(kind).or_default() += 1;
             let actual = package.content_type(uri)?;
-            if rule["HasFixedContent"] == true && info["ContentType"] != actual {
-                issues.push(package_issue(entry, target, "part-content-type", info["ContentType"].clone(), json!({"part_uri":uri,"content_type":actual})));
-                invalid_parts.insert(uri.as_str());
+            if available(s(&info["Version"]), self.target) && rule["HasFixedContent"] == true && info["ContentType"] != actual {
+                self.issue(entry, "part-content-type", info["ContentType"].clone(), json!({"part_uri":uri,"content_type":actual}));
+                self.invalid_parts.insert(uri.clone());
             }
         }
         for (kind, (rule, info)) in rules {
-            if !available(s(&info["Version"]), target) { continue; }
-            let count = counts.get(kind).copied().unwrap_or(0);
-            if count > 1 && rule["MaxOccursGreatThanOne"] != true {
-                issues.push(package_issue(entry, target, "part-cardinality", format!("at most one {kind}"), count));
-            }
-            if count == 0 && rule["MinOccursIsNonZero"] == true {
-                issues.push(package_issue(entry, target, "part-required", format!("at least one {kind}"), count));
-            }
+            if !available(s(&info["Version"]), self.target) { continue; }
+            let count = entry.relationships.iter().filter(|r| r.uri.is_some() && r.relationship.kind == *kind).count();
+            if count > 1 && rule["MaxOccursGreatThanOne"] != true { self.issue(entry, "part-cardinality", format!("at most one {kind}"), count); }
+            if count == 0 && rule["MinOccursIsNonZero"] == true { self.issue(entry, "part-required", format!("at least one {kind}"), count); }
         }
+        Ok(())
     }
-    let mut trees = HashMap::new();
-    let mut scope = Vec::new();
-    for entry in &entries {
-        if entry.uri == "/" { continue; }
+    /// The part's XML, or `None` when it has none to check.
+    fn load(&mut self, package: &mut PackageData, entry: &Entry) -> Result<Option<Xml>> {
         let info = part(entry.name);
-        if !available(s(&info["Version"]), target) || invalid_parts.contains(entry.uri.as_str()) {
-            gaps.insert(format!("unchecked-part:{}", entry.uri));
-            continue;
-        }
-        if info["Root"].is_null() && info["RootElement"].is_null() { if info.is_null() { gaps.insert(format!("opaque-part:{}", entry.uri)); } continue; }
-        match package.load_xml(&entry.uri) {
-            Ok(xml) => {
-                let doc = xml.read()?;
-                let actual = &doc.node(doc.root)?.element().unwrap().name;
-                match part_root(entry.name.unwrap()) {
-                    Ok(_) if actual.uri.starts_with("http://purl.oclc.org/ooxml/") => { gaps.insert(format!("strict-part-root:{}", entry.uri)); }
-                    Ok(expected) if (actual.uri.as_str(), actual.local.as_str()) != expected => {
-                        issues.push(package_issue(entry, target, "part-root", json!([expected.0, expected.1]), json!([actual.uri, actual.local])));
-                    }
-                    Err(_) => { gaps.insert(format!("unknown-part-root:{}", entry.uri)); }
-                    _ => (),
-                }
-                drop(doc);
-                scope.push(entry.uri.clone());
-                trees.insert(entry.uri.as_str(), xml);
-            }
+        if entry.uri == "/" { return Ok(None); }
+        if !available(s(&info["Version"]), self.target) || self.invalid_parts.contains(&entry.uri) { self.gap(entry, "unchecked-part"); return Ok(None); }
+        if info.is_null() { self.gap(entry, "opaque-part"); }
+        if info["Root"].is_null() && info["RootElement"].is_null() { return Ok(None); }
+        let xml = match package.load_xml(&entry.uri) {
+            Ok(xml) => xml,
             Err(error) => {
-                incomplete.push(json!({"part_uri":entry.uri,"error":error.to_string()}));
-                issues.push(package_issue(entry, target, "part-xml", "well-formed XML", error.to_string()));
+                self.incomplete.push(json!({"part_uri":entry.uri,"error":error.to_string()}));
+                self.issue(entry, "part-xml", "well-formed XML", error.to_string());
+                return Ok(None);
             }
+        };
+        let doc = xml.read()?;
+        let actual = doc.element(doc.root)?.name.expanded();
+        match part_root(entry.name.unwrap()) {
+            Ok(_) if actual.0.starts_with("http://purl.oclc.org/ooxml/") => self.gap(entry, "strict-part-root"),
+            Ok(expected) if actual != expected => self.issue(entry, "part-root", json!(expected), json!(actual)), Ok(_) => (),
+            Err(_) => self.gap(entry, "unknown-part-root")
         }
+        drop(doc);
+        Ok(Some(xml))
     }
+}
+
+pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
+    check_target(target)?;
+    let entries = related_parts(package)?;
+    let mut validation = Validation { target, report: Report::default(), incomplete: Vec::new(), invalid_parts: HashSet::new() };
+    for entry in &entries { validation.check_relationships(package, entry)?; }
+    let mut parts = Vec::new();
+    for entry in &entries { if let Some(xml) = validation.load(package, entry)? { parts.push((entry, xml)); } }
+    let Validation { mut report, mut incomplete, invalid_parts, .. } = validation;
     // XML loading already checks those payloads. Stream remaining archive entries without inflating them twice.
     for (uri, error) in package.archive_errors() {
-        issues.push(json!({"rule_id":"archive-integrity","category":"package","severity":"error","node":null,"part_uri":uri,
+        report.issues.push(json!({"rule_id":"archive-integrity","category":"package","severity":"error","node":null,"part_uri":uri,
             "target":target,"expected":"readable payload with matching CRC and size","actual":error,"rule_provenance":{"source":"ZIP"}}));
         incomplete.push(json!({"part_uri":uri,"error":error}));
     }
-    let (mut checked, mut semantic_checks, mut skipped) = (0_u64, 0_u64, Vec::new());
-    for entry in &entries {
-        let Some(xml) = trees.get(entry.uri.as_str()) else { continue; };
-        let dependencies =
-            part_index().paths.iter().filter_map(|&path| Some((path.to_string(), trees.get(dependency(&entries, &entry.uri, path)?)?.clone()))).collect();
+    for (entry, xml) in &parts {
+        let tree = |path| dependency(&entries, &entry.uri, path).and_then(|uri| parts.iter().find(|(entry, _)| entry.uri == uri)).map(|(_, xml)| xml.clone());
+        let dependencies = reference_parts().into_iter().filter_map(|path| Some((path.to_string(), tree(path)?))).collect();
         let relationships = entry.relationships.iter().map(|r| (r.relationship.id.clone(), r.relationship.kind.clone())).collect();
-        let mut report = analyze_tree(xml, target, &dependencies, Some(&relationships), incomplete.is_empty() && invalid_parts.is_empty())?;
-        for mut issue in report["issues"].as_array_mut().unwrap().drain(..) {
-            issue["part_uri"] = entry.uri.clone().into();
-            issue["target"] = target.into();
-            issues.push(issue);
-        }
-        checked += report["coverage"]["schema_nodes_checked"].as_u64().unwrap();
-        semantic_checks += report["coverage"]["semantic_checks"].as_u64().unwrap();
-        for mut region in report["coverage"]["skipped_regions"].as_array_mut().unwrap().drain(..) {
-            region["part_uri"] = entry.uri.clone().into();
-            skipped.push(region);
-        }
-        gaps.extend(arr(&report["coverage"]["gaps"]).iter().map(|g| s(g).to_string()));
+        report.add_part(&entry.uri, target, analyze_tree(xml, target, &dependencies, Some(&relationships), incomplete.is_empty() && invalid_parts.is_empty())?);
     }
-    Ok(json!({"issues":issues,"target":target,"source":schema()["source"],"scope":{"part_uris":scope},
-        "coverage":{"schema_nodes_checked":checked,"semantic_checks":semantic_checks,"skipped_regions":skipped,"complete":false,
-            "gaps":gaps,"incomplete_dependencies":incomplete}}))
+    let mut report = report.json(target);
+    report["scope"] = json!({"part_uris":parts.iter().map(|(entry, _)| &entry.uri).collect::<Vec<_>>()});
+    report["coverage"]["incomplete_dependencies"] = incomplete.into();
+    Ok(report)
 }
 
 #[pyfunction]
 #[pyo3(signature=(package, name, create=false))]
 pub fn declared_part(package: &Package, name: &str, create: bool) -> Result<Option<Part>> {
-    let uri = declared_uri(&mut *package.lock()?, name, create)?;
-    uri.map(|uri| package.part(&uri)).transpose()
+    let found = declared(&mut *package.lock()?, name, create)?;
+    found.map(|(uri, _)| package.part(&uri)).transpose()
 }
 
 #[pyfunction]
@@ -292,31 +270,24 @@ pub fn validate_package(py: Python<'_>, package: &Package, target: &str) -> Resu
     py.detach(|| validate(&mut *package.lock()?, target).map(|report| report.to_string()))
 }
 
-fn create_declared(package: &mut PackageData, main: &str, info: &Value, expected: (&str, &str)) -> Result<String> {
-    let base = format!("{}/{}", main.rsplit_once('/').map_or("", |(dir, _)| dir), s(&info["Target"]));
-    let names: HashSet<_> = package.part_names().into_iter().map(|n| n.to_lowercase()).collect();
-    let mut uri = format!("{base}.xml");
-    let mut number = 0;
-    while names.contains(&uri.to_lowercase()) {
-        number += 1;
-        uri = format!("{base}{number}.xml");
-    }
-    let prefix = prefix_of(expected.0);
-    let root = Element { name: Name { uri: expected.0.into(), local: expected.1.into(), prefix: prefix.into() }, attributes: Vec::new(),
-        namespaces: vec![(prefix.into(), expected.0.into())].into() };
-    package.add_part(&uri, s(&info["ContentType"]), &Document::from_element(root).serialize()?)?;
-    package.add_relationship(main, s(&info["RelationshipType"]), &uri, "Internal", None)?;
+fn create_part(package: &mut PackageData, source: &str, info: &Value, root: RootName) -> Result<String> {
+    let directory = if source == "/" { format!("/{}", s(&info["Paths"]["General"])) } else { source.rsplit_once('/').unwrap().0.into() };
+    let base = format!("{directory}/{}", s(&info["Target"]));
+    let uri = package.unused_uri(|n| if n == 0 { format!("{base}.xml") } else { format!("{base}{n}.xml") });
+    let element = Element::new(root.0, root.1, prefix_of(root.0));
+    package.add_part(&uri, s(&info["ContentType"]), Document::from_element(element).serialize()?.as_bytes())?;
+    package.add_relationship(source, s(&info["RelationshipType"]), &uri, "Internal", None)?;
     Ok(uri)
 }
 
 #[pyfunction]
 pub fn add_declared_part(package: &Package, name: &str) -> Result<Part> {
     let info = part(Some(name));
-    if info.is_null() { return Err(Error::Invalid(format!("Unknown declared part {name}"))); }
+    if info.is_null() { return Err(invalid(format!("Unknown declared part {name}"))); }
     let uri = {
         let mut guard = package.lock()?;
         let main = guard.main_part().to_string();
-        create_declared(&mut guard, &main, info, part_root(name)?)?
+        create_part(&mut guard, &main, info, part_root(name)?)?
     };
     package.part(&uri)
 }

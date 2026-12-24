@@ -1,14 +1,12 @@
 //! Word text projections and edits over the native XML tree. Offsets count Unicode code points.
-use crate::{error::{Error, Result}, xml::{self, Document, Element, Name, NodeKind, Xml}};
+use crate::{error::{invalid, unsupported, Error, Result}, xml::{self, Document, Element, NodeKind, Xml}};
 use pyo3::prelude::*;
-use std::collections::HashMap;
 
 pub const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 pub const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
-pub const XML: &str = "http://www.w3.org/XML/1998/namespace";
+pub const XML: &str = xml::XML_NS;
+pub const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 pub const OPAQUE: &str = "\u{fffc}";
-fn invalid(message: &str) -> Error { Error::Invalid(message.into()) }
-pub(crate) fn unsupported(message: &str) -> Error { Error::Unsupported(message.into()) }
 pub fn name(doc: &Document, id: usize) -> Option<&str> { doc.node(id).ok()?.element().filter(|e| e.name.uri == W).map(|e| e.name.local.as_str()) }
 pub fn container(name: &str) -> bool { matches!(name, "document" | "body" | "hdr" | "ftr" | "footnote" | "endnote" | "comment" | "tbl" | "tr" | "tc") }
 pub(crate) fn marker(name: &str) -> bool {
@@ -18,12 +16,7 @@ pub(crate) fn marker(name: &str) -> bool {
     )
 }
 pub fn child(doc: &Document, id: usize, local: &str) -> Option<usize> { doc.element_children(id).ok()?.find(|&id| name(doc, id) == Some(local)) }
-pub fn unique_child(doc: &Document, parent: usize, local: &str) -> Result<Option<usize>> {
-    let mut children = doc.element_children(parent)?.filter(|&id| name(doc, id) == Some(local));
-    let result = children.next();
-    if children.next().is_some() { return Err(Error::Invalid(format!("Multiple {local} elements"))); }
-    Ok(result)
-}
+pub fn unique_child(doc: &Document, parent: usize, local: &str) -> Result<Option<usize>> { doc.unique_child(parent, W, local) }
 pub fn inside(doc: &Document, root: usize, mut id: usize) -> Result<()> {
     loop {
         if id == root { return Ok(()); }
@@ -83,11 +76,6 @@ pub fn unsafe_content(doc: &Document, id: usize) -> bool {
         _ => doc.node(id).is_ok_and(|n| n.children.iter().any(|&id| unsafe_content(doc, id)))
     }
 }
-fn text_of(doc: &Document, id: usize) -> String {
-    doc.node(id).map(|n| {
-        n.children.iter().filter_map(|id| match &doc.nodes[*id].as_ref()?.kind { NodeKind::Text(s) => Some(s.as_str()), _ => None }).collect()
-    }).unwrap_or_default()
-}
 pub fn token(doc: &Document, id: usize) -> Result<String> {
     let node = doc.node(id)?;
     let Some(e) = node.element() else {
@@ -95,7 +83,7 @@ pub fn token(doc: &Document, id: usize) -> Result<String> {
     };
     Ok(match name(doc, id) {
         Some("rPr" | "annotationRef" | "commentReference" | "footnoteRef" | "endnoteRef" | "footnoteReference" | "endnoteReference" | "fldChar" | "instrText"
-            | "delInstrText" | "lastRenderedPageBreak",) => String::new(), Some("t" | "delText") => text_of(doc, id), Some("tab") => "\t".into(),
+            | "delInstrText" | "lastRenderedPageBreak",) => String::new(), Some("t" | "delText") => doc.text(id)?, Some("tab") => "\t".into(),
         Some("br" | "cr") if e.attribute(W, "type").unwrap_or("textWrapping") == "textWrapping" => "\u{b}".into(), _ => OPAQUE.into()
     })
 }
@@ -119,10 +107,7 @@ pub struct Field {
     pub close: Option<usize>
 }
 #[derive(Default, Debug)]
-pub struct Projection {
-    pub text: String, pub len: usize, pub spans: Vec<Span>, pub barriers: Vec<Barrier>, pub fields: Vec<Field>, pub positions: HashMap<usize, usize>,
-    open: Vec<Field>
-}
+pub struct Projection { pub text: String, pub len: usize, pub spans: Vec<Span>, pub barriers: Vec<Barrier>, pub fields: Vec<Field>, open: Vec<Field> }
 impl Projection {
     fn push(&mut self, value: &str) {
         self.text.push_str(value);
@@ -155,73 +140,79 @@ impl Projection {
         }
     }
 }
-pub fn paragraph(doc: &Document, element: usize, view: View, positions: bool) -> Result<Projection> {
-    fn visit(doc: &Document, root: usize, parent: usize, visible: bool, view: View, positions: bool, out: &mut Projection) -> Result<()> {
-        for &id in &doc.node(parent)?.children {
-            if positions { out.positions.insert(id, out.len); }
-            let node = doc.node(id)?;
-            let start = out.len;
-            match name(doc, id) {
-                Some("r") => {
-                    for &item in &node.children {
-                        if positions { out.positions.insert(item, out.len); }
-                        if !visible { continue; }
-                        let value = token(doc, item)?;
-                        let text = matches!(name(doc, item), Some("t" | "delText"));
-                        if value == OPAQUE && !text { out.block(out.len, out.len + 1, false); }
-                        if matches!(doc.node(item)?.kind, NodeKind::Comment(_) | NodeKind::Pi { .. })
-                            || matches!(name(doc, item), Some("annotationRef" | "footnoteRef" | "endnoteRef")) { out.block(out.len, out.len, false); }
-                        if text && doc.node(item)?.children.iter().any(|&id| !matches!(doc.nodes[id].as_ref().unwrap().kind, NodeKind::Text(_))) {
-                            out.block(out.len, out.len + value.chars().count().max(1), false);
-                        }
-                        match name(doc, item) {
-                            Some("fldChar") => out.field_marker(id, doc.node(item)?.element().unwrap().attribute(W, "fldCharType").unwrap_or("")),
-                            Some("instrText" | "delInstrText") => {
-                                if let Some(field) = out.open.last_mut() { field.instruction.push_str(&text_of(doc, item)); }
-                            }
-                            _ => (),
-                        }
-                        out.push(&value);
-                    }
-                    if visible && history(doc, id) { out.block(start, out.len, true); }
-                }
-                Some(local @ ("ins" | "del" | "hyperlink")) => {
-                    visit(doc, root, id, visible && view.includes(local), view, positions, out)?;
-                    out.block(start, out.len, true);
-                }
-                Some("fldSimple") => {
-                    visit(doc, root, id, visible, view, positions, out)?;
-                    if visible {
-                        let instruction = node.element().unwrap().attribute(W, "instr").unwrap_or("").into();
-                        let result = (start, out.len);
-                        if result.0 == result.1 { out.push(OPAQUE); }
-                        out.fields.push(Field { start, end: out.len, result, instruction, element: id, separate: None, close: None });
-                    }
-                }
-                Some("bookmarkStart" | "bookmarkEnd" | "commentRangeStart" | "commentRangeEnd" | "pPr" | "proofErr") => (),
-                _ if visible => {
-                    if matches!(node.kind, NodeKind::Comment(_) | NodeKind::Pi { .. }) { out.block(out.len, out.len, false); }
-                    if node.element().is_some() || matches!(&node.kind, NodeKind::Text(s) if !s.trim().is_empty()) {
-                        out.block(out.len, out.len + 1, false);
-                        out.push(OPAQUE);
-                    }
-                }
-                _ => (),
+/// Projects a paragraph's nodes in order, noting where it reaches the node `seek`.
+struct Projector<'a> { doc: &'a Document, view: View, seek: Option<usize>, found: Option<usize>, out: Projection }
+impl Projector<'_> {
+    fn reach(&mut self, id: usize) { if self.seek == Some(id) { self.found = Some(self.out.len); } }
+    fn children(&mut self, parent: usize, visible: bool) -> Result<()> { self.doc.node(parent)?.children.iter().try_for_each(|&id| self.node(id, visible)) }
+    fn node(&mut self, id: usize, visible: bool) -> Result<()> {
+        self.reach(id);
+        let (doc, start) = (self.doc, self.out.len);
+        let node = doc.node(id)?;
+        match name(doc, id) {
+            Some("r") => {
+                for &item in &node.children { self.reach(item); if visible { self.run_item(id, item)?; } }
+                if visible && history(doc, id) { self.out.block(start, self.out.len, true); }
             }
-            if parent == root { out.spans.push(Span { element: node.element().map(|_| id), start, end: out.len }); }
+            Some(local @ ("ins" | "del" | "hyperlink")) => {
+                self.children(id, visible && self.view.includes(local))?;
+                self.out.block(start, self.out.len, true);
+            }
+            Some("fldSimple") => {
+                self.children(id, visible)?;
+                if visible {
+                    let result = (start, self.out.len);
+                    if result.0 == result.1 { self.out.push(OPAQUE); }
+                    let instruction = doc.attribute(id, W, "instr").unwrap_or("").into();
+                    self.out.fields.push(Field { start, end: self.out.len, result, instruction, element: id, separate: None, close: None });
+                }
+            }
+            Some("bookmarkStart" | "bookmarkEnd" | "commentRangeStart" | "commentRangeEnd" | "pPr" | "proofErr") => (),
+            _ if visible => {
+                if matches!(node.kind, NodeKind::Comment(_) | NodeKind::Pi { .. }) { self.out.block(start, start, false); }
+                if node.element().is_some() || matches!(&node.kind, NodeKind::Text(s) if !s.trim().is_empty()) {
+                    self.out.block(start, start + 1, false);
+                    self.out.push(OPAQUE);
+                }
+            }
+            _ => (),
         }
         Ok(())
     }
-    let mut result = Projection::default();
-    visit(doc, element, element, true, view, positions, &mut result)?;
+    fn run_item(&mut self, run: usize, item: usize) -> Result<()> {
+        let (doc, out) = (self.doc, &mut self.out);
+        let (local, value, at) = (name(doc, item), token(doc, item)?, out.len);
+        if matches!(local, Some("t" | "delText")) {
+            if !doc.only_text(item)? { out.block(at, at + value.chars().count().max(1), false); }
+        } else if value == OPAQUE { out.block(at, at + 1, false); }
+        if matches!(doc.node(item)?.kind, NodeKind::Comment(_) | NodeKind::Pi { .. }) || matches!(local, Some("annotationRef" | "footnoteRef" | "endnoteRef")) {
+            out.block(at, at, false);
+        }
+        match local {
+            Some("fldChar") => out.field_marker(run, doc.attribute(item, W, "fldCharType").unwrap_or("")),
+            Some("instrText" | "delInstrText") => { if let Some(field) = out.open.last_mut() { field.instruction.push_str(&doc.text(item)?); } } _ => ()
+        }
+        out.push(&value);
+        Ok(())
+    }
+}
+/// The projection of `element`'s content, and the position of the node `seek` in it.
+fn project(doc: &Document, element: usize, view: View, seek: Option<usize>) -> Result<(Projection, Option<usize>)> {
+    let mut projector = Projector { doc, view, seek, found: None, out: Projection::default() };
+    for &id in &doc.node(element)?.children {
+        let start = projector.out.len;
+        projector.node(id, true)?;
+        projector.out.spans.push(Span { element: doc.node(id)?.element().map(|_| id), start, end: projector.out.len });
+    }
+    let mut result = projector.out;
     // A field left open here continues in a later paragraph, so its tail stays opaque.
     for field in std::mem::take(&mut result.open) { result.block(field.start, result.len, false); }
-    Ok(result)
+    Ok((result, projector.found))
 }
+pub fn paragraph(doc: &Document, element: usize, view: View) -> Result<Projection> { Ok(project(doc, element, view, None)?.0) }
 pub fn marks(doc: &Document, paragraph: usize) -> Vec<usize> {
     child(doc, paragraph, "pPr").and_then(|p| child(doc, p, "rPr"))
-        .map(|p| doc.nodes[p].as_ref().unwrap().children.iter().copied().filter(|&id| matches!(name(doc, id), Some("ins" | "del"))).collect())
-        .unwrap_or_default()
+        .map(|p| doc.live(p).children.iter().copied().filter(|&id| matches!(name(doc, id), Some("ins" | "del"))).collect()).unwrap_or_default()
 }
 pub fn adjacent(doc: &Document, first: usize, second: usize) -> Result<bool> {
     let parent = doc.node(first)?.parent;
@@ -256,7 +247,7 @@ pub fn paragraphs(doc: &Document, root: usize, view: View) -> Result<Vec<Row>> {
             if !hidden { position += 1; }
         }
         let projection = match id {
-            Some(id) => paragraph(doc, id, view, false)?,
+            Some(id) => paragraph(doc, id, view)?,
             None => {
                 let mut projection = Projection::default();
                 projection.push(OPAQUE);
@@ -284,21 +275,18 @@ fn slice(value: &str, start: usize, end: usize) -> String { value.chars().skip(s
 
 /// A detached XML shell used only to snapshot the formatting that an edit will reuse.
 pub fn shell(doc: &Document, template: Option<usize>, properties: &[usize]) -> Result<Document> {
-    let element = match template { Some(id) => doc.node(id)?.element().ok_or_else(|| invalid("Expected an XML element"))?.clone(), None => word_element("r") };
+    let element = match template { Some(id) => doc.element(id)?.clone(), None => word_element("r") };
     let mut result = Document::from_element(element);
     for &id in properties { result.import(doc, id, Some(result.root))?; }
     Ok(result)
 }
-pub fn word_element(local: &str) -> Element {
-    Element { name: Name { uri: W.into(), local: local.into(), prefix: "w".into() }, attributes: Vec::new(),
-        namespaces: vec![(String::new(), String::new()), ("xml".into(), XML.into()), ("w".into(), W.into())].into() }
-}
+pub fn word_element(local: &str) -> Element { Element::new(W, local, "w") }
 pub fn attach(doc: &mut Document, parent: usize, index: usize, source: &Document) -> Result<usize> { doc.import_at(source, source.root, parent, index) }
 pub fn run_text(doc: &Document, template: Option<usize>, text: &str) -> Result<Document> {
     if text.contains(['\n', '\r']) { return Err(unsupported("Paragraph insertion/joining is unsupported; use \\v for a line break")); }
     if !text.chars().all(|c| c == '\u{b}' || xml::xml_char(c)) { return Err(invalid("Illegal XML character")); }
-    let properties = template.map(|id| doc.nodes[id].as_ref().unwrap().children.iter().copied().filter(|&id| name(doc, id) == Some("rPr")).collect::<Vec<_>>())
-        .unwrap_or_default();
+    let properties =
+        template.map(|id| doc.live(id).children.iter().copied().filter(|&id| name(doc, id) == Some("rPr")).collect::<Vec<_>>()).unwrap_or_default();
     let mut result = shell(doc, template, &properties)?;
     let mut start = 0;
     let append = |result: &mut Document, local: &str, value: &str| -> Result<()> {
@@ -401,7 +389,7 @@ pub fn expand_link(doc: &mut Document, hyperlink: usize, url: Option<&str>) -> R
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cut { Insertion, Inside, Whole }
 pub fn boundary(doc: &mut Document, paragraph_id: usize, offset: usize, cut: Cut) -> Result<usize> {
-    let projected = paragraph(doc, paragraph_id, View::Current, false)?;
+    let projected = paragraph(doc, paragraph_id, View::Current)?;
     let index_of = |element| projected.spans.iter().position(|s| s.element == Some(element));
     let fields = projected.fields.iter();
     // An offset at a field's start is before the field, not inside its zero-width markers, unless the range is its result.
@@ -458,14 +446,14 @@ pub fn isolate(doc: &mut Document, selection: Selection, extract_references: boo
     let Selection { paragraph: p, start, end, template, anchor, cut } = selection;
     // Word rewrites a simple field in the complex form when editing it: a boundary inside one, or a replacement containing one, converts it first.
     let inside = |f: &Field, offset| f.start < offset && offset < f.end;
-    let simple = paragraph(doc, p, View::Current, false)?.fields.into_iter()
+    let simple = paragraph(doc, p, View::Current)?.fields.into_iter()
         .filter(|f| name(doc, f.element) == Some("fldSimple") && (inside(f, start) || inside(f, end) || !anchor && start <= f.start && f.end <= end))
         .map(|f| f.element).collect::<Vec<_>>();
     for field in simple { expand_field(doc, field)?; }
     let index = boundary(doc, p, start, cut)?;
     let stop = boundary(doc, p, end, cut)?;
     // Runs overlapping the range, plus the zero-width field markers cut into it by a whole-field boundary.
-    let projected = paragraph(doc, p, View::Current, false)?;
+    let projected = paragraph(doc, p, View::Current)?;
     let runs = projected.spans.iter().enumerate().filter_map(|(i, s)| {
         s.element.filter(|&id| {
             name(doc, id) == Some("r") && (s.start < end && s.end > start || (index..stop).contains(&i) && doc.node(id).ok()
@@ -532,7 +520,7 @@ pub fn join(doc: &mut Document, first: usize, second: usize) -> Result<usize> {
 }
 pub fn split_paragraph(doc: &mut Document, id: usize, offset: usize) -> Result<(usize, usize)> {
     check_paragraph(doc, id, false, false)?;
-    let projected = paragraph(doc, id, View::Current, false)?;
+    let projected = paragraph(doc, id, View::Current)?;
     if offset > projected.len { return Err(invalid("Range positions are outside the story")); }
     preflight(doc, id, &projected, offset, offset, false, false)?;
     let index = boundary(doc, id, offset, Cut::Insertion)?;
@@ -606,12 +594,11 @@ impl Story {
     pub fn position_native(&self, marker_id: usize) -> Result<usize> {
         let doc = self.xml.read()?;
         if !name(&doc, marker_id).is_some_and(marker) { return Err(invalid("Expected a zero-width Word marker in this story")); }
-        for row in paragraphs(&doc, self.element, self.view)? {
-            if let Some(id) = row.paragraph {
-                if let Some(position) = paragraph(&doc, id, self.view, true)?.positions.get(&marker_id) { return Ok(row.position + position); }
-            }
-        }
-        Err(invalid("Marker is outside the projected story"))
+        let outside = || invalid("Marker is outside the projected story");
+        let ancestors = std::iter::successors(Some(marker_id), |&id| doc.live(id).parent).collect::<Vec<_>>();
+        let holds = |row: &Row| row.paragraph.is_some_and(|id| ancestors.contains(&id));
+        let row = paragraphs(&doc, self.element, self.view)?.into_iter().find(holds).ok_or_else(outside)?;
+        Ok(row.position + project(&doc, row.paragraph.unwrap(), self.view, Some(marker_id))?.1.ok_or_else(outside)?)
     }
 }
 #[pymethods]

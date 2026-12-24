@@ -55,6 +55,12 @@ def test_create_edit_and_preserve_opaque_payloads(tmp_path):
     before.pop('word/document.xml')
     assert after == before
     assert Package(result).read_part('/WORD/EMBEDDINGS/OBJECT.BIN') == bytes(range(256))
+    created, plain = tmp_path / 'created.docx', tmp_path / 'plain'
+    plain.touch()
+    assert created.stat().st_mode == plain.stat().st_mode
+    created.chmod(0o600)
+    package.save(str(created))
+    assert created.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize('strict', [False, True])

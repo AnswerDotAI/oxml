@@ -1,12 +1,12 @@
 //! Tracked text, paragraph marks and direct-property histories, sharing the native text editor.
-use crate::{error::{Error, Result}, schema, text::{self, *}, xml, xml::{Document, NodeKind, Xml}};
+use crate::{error::{invalid, unsupported, Result}, schema, text::{self, *}, xml, xml::{Document, NodeKind, Xml}};
 use chrono::{DateTime, SecondsFormat, Utc};
 use pyo3::prelude::*;
 use std::{collections::{HashMap, HashSet}, time::SystemTime};
 
 pub fn timestamp(date: Option<&str>) -> Result<String> {
     let date = match date {
-        Some(date) => DateTime::parse_from_rfc3339(date).map_err(|_| Error::Invalid("date requires a timezone-aware datetime".into()))?.with_timezone(&Utc),
+        Some(date) => DateTime::parse_from_rfc3339(date).map_err(|_| invalid("date requires a timezone-aware datetime"))?.with_timezone(&Utc),
         None => DateTime::<Utc>::from(SystemTime::now()),
     };
     Ok(date.to_rfc3339_opts(if date.timestamp_subsec_nanos() == 0 { SecondsFormat::Secs } else { SecondsFormat::Micros }, true))
@@ -14,7 +14,7 @@ pub fn timestamp(date: Option<&str>) -> Result<String> {
 pub struct Metadata { author: String, date: String, used: HashSet<u64>, next: u64 }
 impl Metadata {
     pub fn new(doc: &Document, author: &str, date: Option<&str>) -> Result<Self> {
-        if author.is_empty() { return Err(Error::Invalid("A nonempty author is required".into())); }
+        if author.is_empty() { return Err(invalid("A nonempty author is required")); }
         let date = timestamp(date)?;
         xml::check_value(author)?;
         let used = doc.nodes.iter().flatten().filter_map(|n| n.element()?.attribute(W, "id")?.trim().parse().ok()).collect();
@@ -62,9 +62,7 @@ pub fn runs(doc: &Document, id: usize) -> Result<Vec<usize>> {
                 }
             if local == Some("rPr") {
                 if doc.descendants(item)?.any(|id| revision_name(doc, id).is_some()) { return Err(unsupported("Run-property revisions are unsupported")); }
-            } else if doc.node(item)?.children.iter().any(|&id| !matches!(doc.nodes[id].as_ref().unwrap().kind, NodeKind::Text(_))) {
-                return Err(unsupported("Revision text contains nested XML"));
-            }
+            } else if !doc.only_text(item)? { return Err(unsupported("Revision text contains nested XML")); }
         }
         result.push(run);
     }
@@ -89,7 +87,7 @@ fn check_boundary(doc: &Document, id: usize, following: Option<usize>) -> Result
     }.filter(|&p| name(doc, p) == Some("p")).ok_or_else(|| unsupported("Final paragraph marks and paragraph/table boundaries are unsupported"))?;
     check_paragraph(doc, following, true, true)?;
     if marks(doc, paragraph).len() != 1 || doc.node(id)?.children.iter().any(|&id| {
-        let node = doc.nodes[id].as_ref().unwrap();
+        let node = doc.live(id);
         node.element().is_some() || matches!(&node.kind, NodeKind::Text(s) if !s.trim().is_empty())
     }) { return Err(unsupported("Conflicting or nonempty paragraph-boundary markup is unsupported")); }
     Ok((paragraph, following))
@@ -209,15 +207,15 @@ pub fn revision_text(doc: &Document, id: usize) -> Result<String> {
 }
 pub fn format(doc: &mut Document, scope: usize, target: usize, properties: &Document, previous: Option<Document>, attrs: &mut Metadata) -> Result<usize> {
     let expected = match name(doc, target) {
-        Some("r") => "rPr", Some("p") => "pPr", _ => return Err(Error::Invalid("Formatting target requires a run or paragraph".into()))
+        Some("r") => "rPr", Some("p") => "pPr", _ => return Err(invalid("Formatting target requires a run or paragraph"))
     };
     inside(doc, scope, target)?;
     let paragraph = if expected == "pPr" { Some(target) } else { doc.node(target)?.parent };
     let paragraph = paragraph.filter(|&id| name(doc, id) == Some("p")).ok_or_else(|| unsupported("Formatting requires an ordinary paragraph"))?;
     context(doc, paragraph)?;
-    if name(properties, properties.root) != Some(expected) { return Err(Error::Invalid(format!("Expected w:{expected} properties"))); }
+    if name(properties, properties.root) != Some(expected) { return Err(invalid(format!("Expected w:{expected} properties"))); }
     if expected == "pPr" && properties.element_children(properties.root)?.any(|id| matches!(name(properties, id), Some("rPr" | "sectPr"))) {
-        return Err(Error::Invalid("Supply paragraph base properties only; paragraph-mark and section properties are retained".into()));
+        return Err(invalid("Supply paragraph base properties only; paragraph-mark and section properties are retained"));
     }
     let old = unique_child(doc, target, expected)?;
     if properties.descendants(properties.root)?.any(|id| revision_name(properties, id).is_some())
@@ -312,7 +310,7 @@ pub fn revisions_apply(py: Python<'_>, story: &Story, accept: bool) -> Result<us
 #[pyo3(signature=(story, span, text, author, date=None))]
 pub fn revisions_replace(py: Python<'_>, story: &Story, span: &text::Range, text: &str, author: &str, date: Option<&str>) -> Result<Vec<usize>> {
     span.editable()?;
-    if !story.xml.same_state(&span.story.xml) { return Err(Error::Invalid("Target is outside this story".into())); }
+    if !story.xml.same_state(&span.story.xml) { return Err(invalid("Target is outside this story")); }
     py.detach(|| {
         story.xml.edit(|doc| {
             let mut attrs = Metadata::new(doc, author, date)?;

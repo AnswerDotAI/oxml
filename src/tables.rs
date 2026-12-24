@@ -1,9 +1,7 @@
 //! Structural edits of rectangular tables. Formatting snapshots copy only the affected cells.
-use crate::{definitions::{self, children}, error::{Error, Result}, schema, text::{self, name, W, W14}, xml::{Document, Xml}};
+use crate::{definitions::{self, children}, error::{invalid, unsupported, Error, Result}, schema, text::{self, name, W, W14}, xml::{Document, Xml}};
 use pyo3::prelude::*;
 
-fn invalid(message: &str) -> Error { Error::Invalid(message.into()) }
-fn unsupported(message: &str) -> Error { Error::Unsupported(message.into()) }
 fn indexed(items: &[usize], index: isize) -> Result<usize> {
     let position = if index < 0 { items.len() as isize + index } else { index };
     items.get(position as usize).copied().ok_or_else(|| Error::Index(index.to_string()))

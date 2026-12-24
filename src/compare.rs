@@ -1,21 +1,18 @@
 //! Conservative body comparison using the same native revision operations as explicit edits.
-use crate::{error::{Error, Result}, package::Package, revisions::{self, Metadata}, text::{self, View, W, W14, XML}, xml::{Attribute, Document, NodeKind}};
+use crate::{
+    error::{unsupported, Error, Result}, package::Package, revisions::{self, Metadata}, text::{self, View, R, W, W14, XML}, xml::{Attribute, Document, NodeKind}
+};
 use pyo3::prelude::*;
 use std::{collections::{BTreeMap, HashMap, HashSet}, ops::Range};
 use text::Row;
 use unicode_segmentation::UnicodeSegmentation;
-const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-
-fn unsupported(message: &str) -> Error { Error::Unsupported(message.into()) }
 type Attributes = Vec<(String, String, String)>;
 #[derive(PartialEq, Eq, Hash)]
 enum Key { Element((String, String), Attributes, Vec<(String, String)>, Vec<Key>), Text(String), Comment(String), Pi(String, String) }
 fn attrs(doc: &Document, id: usize, bookkeeping: bool, links: Option<&HashMap<String, String>>) -> Result<Attributes> {
-    let e = doc.node(id)?.element().ok_or_else(|| Error::Invalid("Expected an XML element".into()))?;
+    let e = doc.element(id)?;
     // A hyperlink's relationship id stands for its target, so links compare by where they point.
-    let target = |a: &Attribute| {
-        links.filter(|_| e.name.uri == W && e.name.local == "hyperlink" && a.name.uri == R && a.name.local == "id").and_then(|l| l.get(&a.value))
-    };
+    let target = |a: &Attribute| links.filter(|_| e.name.expanded() == (W, "hyperlink") && a.name.expanded() == (R, "id")).and_then(|l| l.get(&a.value));
     let mut result = e.attributes.iter().filter(|a| {
         !bookkeeping || !(a.name.uri == W && a.name.local.starts_with("rsid") || a.name.uri == W14 && matches!(a.name.local.as_str(), "paraId" | "textId"))
     }).map(|a| (a.name.uri.clone(), a.name.local.clone(), target(a).unwrap_or(&a.value).clone())).collect::<Vec<_>>();
@@ -37,7 +34,7 @@ fn key(doc: &Document, id: usize, omit: &[&str], bookkeeping: bool, inherited: O
         if preserve.is_some() { break; }
         ancestor = doc.node(id)?.parent;
     }
-    let has_elements = node.children.iter().any(|&id| doc.nodes[id].as_ref().unwrap().element().is_some());
+    let has_elements = node.children.iter().any(|&id| doc.live(id).element().is_some());
     let mut children = Vec::new();
     for &id in &node.children {
         let child = doc.node(id)?;
@@ -210,7 +207,7 @@ fn neighbour(doc: &Document, id: usize, forward: bool) -> Result<Option<usize>> 
 fn tokens(doc: &Document, paragraphs: &[usize]) -> Result<String> {
     let mut result = String::new();
     for &id in paragraphs {
-        result.push_str(&text::paragraph(doc, id, View::Current, false)?.text);
+        result.push_str(&text::paragraph(doc, id, View::Current)?.text);
         if neighbour(doc, id, true)?.is_some_and(|next| text::name(doc, next) == Some("p")) { result.push('\n'); }
     }
     Ok(result)
@@ -219,7 +216,7 @@ fn tokens(doc: &Document, paragraphs: &[usize]) -> Result<String> {
 enum Block { Paragraph(String), Other(Key) }
 /// Paragraphs align by text, so formatting differences are found after pairing; other blocks align structurally.
 fn block(doc: &Document, id: usize, links: &HashMap<String, String>) -> Result<Block> {
-    Ok(if text::name(doc, id) == Some("p") { Block::Paragraph(text::paragraph(doc, id, View::Current, false)?.text) }
+    Ok(if text::name(doc, id) == Some("p") { Block::Paragraph(text::paragraph(doc, id, View::Current)?.text) }
     else { Block::Other(key(doc, id, &[], true, None, Some(links))?) })
 }
 /// Aligned paragraph runs of both documents, with the story position where the old run starts.
@@ -230,7 +227,7 @@ struct Cx<'a> { revised: &'a Document, links: [HashMap<String, String>; 2] }
 fn expand_links(doc: &mut Document, root: usize, links: &HashMap<String, String>) -> Result<()> {
     let hyperlinks = doc.descendants(root)?.filter(|&id| text::name(doc, id) == Some("hyperlink")).collect::<Vec<_>>();
     for id in hyperlinks {
-        let url = match doc.node(id)?.element().unwrap().attribute(R, "id") {
+        let url = match doc.element(id)?.attribute(R, "id") {
             Some(rid) => Some(links.get(rid).cloned().ok_or_else(|| Error::Invalid("Hyperlink relationship is missing".into()))?), None => None
         };
         text::expand_link(doc, id, url.as_deref())?;
@@ -249,7 +246,7 @@ impl Cx<'_> {
     fn locate(&self, region: &Region, start: usize, end: usize) -> Result<(usize, usize, usize)> {
         let mut base = 0;
         for (index, &paragraph) in region.new.iter().enumerate() {
-            let len = text::paragraph(self.revised, paragraph, View::Current, false)?.len;
+            let len = text::paragraph(self.revised, paragraph, View::Current)?.len;
             if start >= base && end <= base + len { return Ok((index, start - base, end - base)); }
             base += len + 1;
         }
@@ -274,7 +271,7 @@ fn bookmark_pairs(doc: &Document, nodes: &[usize]) -> Vec<[usize; 2]> {
 }
 /// The content of a scratch paragraph's range, cut at its offsets, as standalone nodes ready to insert, with the bookmarks it wholly encloses.
 fn cut(source: &mut Document, start: usize, end: usize, whole: bool) -> Result<Vec<Document>> {
-    let projected = text::paragraph(source, source.root, View::Current, false)?;
+    let projected = text::paragraph(source, source.root, View::Current)?;
     let selection = text::preflight(source, source.root, &projected, start, end, false, whole)?;
     let isolated = text::isolate(source, selection, false)?;
     let children = &source.node(source.root)?.children;
@@ -290,7 +287,7 @@ fn region_diff(doc: &mut Document, scope: usize, region: &Region, cx: &Cx, metad
     for &id in &region.old { expand_links(doc, id, &cx.links[0])?; }
     for (source, ids) in [(&*doc, &region.old), (cx.revised, &region.new)] {
         for &id in ids {
-            if text::paragraph(source, id, View::Current, false)?.barriers.iter().any(|b| !b.revision && b.start < b.end) {
+            if text::paragraph(source, id, View::Current)?.barriers.iter().any(|b| !b.revision && b.start < b.end) {
                 return Err(unsupported("Changed paragraphs with drawings or other opaque content are unsupported"));
             }
         }
@@ -353,16 +350,16 @@ fn field_instructions(doc: &mut Document, scope: usize, group: &[(usize, usize)]
     let mut fields = Vec::new();
     for &(position, paragraph) in group {
         let offset = position - group[0].0;
-        fields.extend(text::paragraph(doc, paragraph, View::Current, false)?.fields.into_iter().map(|f| (f, paragraph, offset)));
+        fields.extend(text::paragraph(doc, paragraph, View::Current)?.fields.into_iter().map(|f| (f, paragraph, offset)));
     }
-    let expected = text::paragraph(revised, revised.root, View::Current, false)?.fields;
+    let expected = text::paragraph(revised, revised.root, View::Current)?.fields;
     if fields.len() != expected.len() || fields.iter().zip(&expected).any(|((f, _, offset), e)| (f.start + offset, f.end + offset) != (e.start, e.end)) {
         return Err(unsupported("Changed fields are unsupported"));
     }
     let mut replaced: Vec<(usize, usize)> = Vec::new();
     for ((field, paragraph, _), new) in fields.iter().zip(&expected) {
         if field.instruction == new.instruction || replaced.iter().any(|&(s, e)| s <= new.start && new.end <= e) { continue; }
-        let projected = text::paragraph(doc, *paragraph, View::Current, false)?;
+        let projected = text::paragraph(doc, *paragraph, View::Current)?;
         let part = text::preflight(doc, *paragraph, &projected, field.start, field.end, false, true)?;
         let chunk = cut(revised, new.start, new.end, true)?;
         revisions::apply_replacement(doc, scope, vec![part], vec![chunk], false, metadata)?;
@@ -372,12 +369,12 @@ fn field_instructions(doc: &mut Document, scope: usize, group: &[(usize, usize)]
 }
 /// Retained runs whose properties differ from the revised run at the same offsets, as `(paragraph, start, end, properties)`.
 fn run_formatting(doc: &Document, group: &[(usize, usize)], revised: &Document) -> Result<Vec<(usize, usize, usize, Document)>> {
-    let new_runs = text::paragraph(revised, revised.root, View::Current, false)?.spans.into_iter()
+    let new_runs = text::paragraph(revised, revised.root, View::Current)?.spans.into_iter()
         .filter_map(|s| s.element.filter(|&id| text::name(revised, id) == Some("r") && s.start < s.end).map(|id| (s.start, s.end, id))).collect::<Vec<_>>();
     let mut result = Vec::new();
     for &(position, paragraph) in group {
         let offset = position - group[0].0;
-        for span in text::paragraph(doc, paragraph, View::Current, false)?.spans {
+        for span in text::paragraph(doc, paragraph, View::Current)?.spans {
             let Some(run) = span.element.filter(|&id| text::name(doc, id) == Some("r") && !text::history(doc, id) && span.start < span.end) else { continue; };
             for &(start, end, new) in &new_runs {
                 let (low, high) = ((span.start + offset).max(start), (span.end + offset).min(end));
@@ -403,7 +400,7 @@ fn pair_properties(
         paragraph_properties(doc, scope, group.last().unwrap().1, revised, metadata)?;
         field_instructions(doc, scope, group, revised, metadata)?;
         for (paragraph, start, end, properties) in run_formatting(doc, group, revised)? {
-            let projected = text::paragraph(doc, paragraph, View::Current, false)?;
+            let projected = text::paragraph(doc, paragraph, View::Current)?;
             let selection = text::preflight(doc, paragraph, &projected, start, end, false, false)?;
             for run in text::isolate(doc, selection, false)?.runs { revisions::format(doc, scope, run, &properties, None, metadata)?; }
         }
