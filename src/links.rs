@@ -1,13 +1,11 @@
 //! Bookmark markers and hyperlink wrappers over native story ranges.
-use crate::{error::{Error, Result}, package::{Package, Relationship}, text::{self, Range, Story, View, W}, xml::{self, Document, Xml}};
+use crate::{error::{invalid, unsupported, Error, Result}, package::{Package, Relationship}, text::{self, Range, Story, View, R, W}, xml::{self, Document, Xml}};
 use pyo3::prelude::*;
 use std::collections::HashSet;
 
-const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const STRICT_HYPERLINK: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink";
-fn invalid(message: &str) -> Error { Error::Invalid(message.into()) }
-fn editable(story: &Story) -> Result<()> { if story.view != View::Current { return Err(text::unsupported("Original text view is read-only")); } Ok(()) }
+fn editable(story: &Story) -> Result<()> { if story.view != View::Current { return Err(unsupported("Original text view is read-only")); } Ok(()) }
 fn selection(story: &Story, span: &Range, anchor: bool) -> Result<text::Selection> {
     editable(story)?;
     span.editable()?;
@@ -94,7 +92,7 @@ impl Bookmarks {
             let mut used = HashSet::new();
             for id in doc.element_ids() {
                 if !matches!(text::name(&doc, id), Some("bookmarkStart" | "bookmarkEnd")) { continue; }
-                let e = doc.node(id)?.element().unwrap();
+                let e = doc.element(id)?;
                 if e.attribute(W, "name") == Some(name) { return Err(invalid("Bookmark name already exists")); }
                 used.insert(integer(e.attribute(W, "id"))?);
             }
@@ -126,12 +124,12 @@ impl Bookmark {
     }
     fn end(&self) -> Result<usize> {
         let doc = self.bookmarks.story.xml.read()?;
-        let ident = integer(doc.node(self.element)?.element().unwrap().attribute(W, "id"))?;
+        let ident = integer(doc.element(self.element)?.attribute(W, "id"))?;
         let mut starts = Vec::new();
         let mut ends = Vec::new();
         for id in doc.descendants(self.bookmarks.story.element)? {
             if !matches!(text::name(&doc, id), Some("bookmarkStart" | "bookmarkEnd")) { continue; }
-            if integer(doc.node(id)?.element().unwrap().attribute(W, "id"))? != ident { continue; }
+            if integer(doc.element(id)?.attribute(W, "id"))? != ident { continue; }
             if text::name(&doc, id) == Some("bookmarkStart") { starts.push(id); } else { ends.push(id); }
         }
         if starts.len() != 1 { return Err(invalid("Ambiguous bookmark ID")); }
@@ -201,7 +199,7 @@ impl Hyperlinks {
     }
     fn references(&self, ident: &str) -> Result<usize> {
         let doc = self.story.xml.read()?;
-        Ok(doc.element_ids().into_iter().filter(|&id| doc.node(id).unwrap().element().unwrap().attributes.iter().any(|a| a.value == ident)).count())
+        Ok(doc.element_ids().into_iter().filter(|&id| doc.element(id).unwrap().attributes.iter().any(|a| a.value == ident)).count())
     }
     fn release(&self, uri: &str, relation: Option<Relationship>) -> Result<()> {
         let Some(rel) = relation.filter(|r| matches!(r.kind.as_str(), HYPERLINK | STRICT_HYPERLINK)) else { return Ok(()) };
@@ -254,10 +252,9 @@ impl Hyperlinks {
 pub struct Hyperlink { hyperlinks: Hyperlinks, element: usize }
 impl Hyperlink {
     fn relationship(&self) -> Result<Option<Relationship>> {
-        let ident = self.xml().attribute(self.element, R, "id")?;
-        let Some(ident) = ident else { return Ok(None) };
+        let Some(ident) = self.xml().attribute(self.element, R, "id")? else { return Ok(None) };
         let uri = self.hyperlinks.owner()?;
-        Ok(self.hyperlinks.package.lock()?.relationships(&uri)?.into_iter().find(|r| r.id == ident))
+        self.hyperlinks.package.lock()?.relationship(&uri, &ident)
     }
 }
 #[pymethods]
@@ -269,7 +266,7 @@ impl Hyperlink {
     #[getter]
     pub fn anchor(&self) -> Result<Option<String>> { self.xml().attribute(self.element, W, "anchor") }
     #[getter]
-    pub fn text(&self) -> Result<String> { Ok(text::paragraph(&*self.xml().read()?, self.element, self.hyperlinks.story.view, false)?.text) }
+    pub fn text(&self) -> Result<String> { Ok(text::paragraph(&*self.xml().read()?, self.element, self.hyperlinks.story.view)?.text) }
     #[getter]
     pub fn target(&self) -> Result<Option<String>> {
         let relationship = self.relationship()?;
@@ -326,7 +323,7 @@ impl Hyperlink {
             text::inside(&doc, self.hyperlinks.story.element, self.element)?;
             let (parent, index) = doc.position(self.element)?;
             let parent =
-                parent.filter(|&p| text::name(&doc, p) == Some("p")).ok_or_else(|| text::unsupported("Only direct paragraph hyperlinks can be unwrapped"))?;
+                parent.filter(|&p| text::name(&doc, p) == Some("p")).ok_or_else(|| unsupported("Only direct paragraph hyperlinks can be unwrapped"))?;
             text::context(&doc, parent)?;
             (parent, index)
         };

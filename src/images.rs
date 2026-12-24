@@ -1,8 +1,8 @@
 //! Inline picture markup, image sniffing and the owning part's image relationship.
-use crate::{error::{Error, Result}, package::PackageData, package_schema::story_nodes, xml::{self, Xml}};
+use crate::{error::{invalid, Result}, package::PackageData, package_schema::story_nodes, text::R, xml::{self, Xml}};
 use std::collections::HashSet;
 
-const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+pub(crate) const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 const DRAWING: &[u8] = br#"<w:drawing xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -75,10 +75,8 @@ fn next_drawing_id(package: &mut PackageData) -> Result<u32> {
             let xml = package.load_xml(&uri)?;
             let doc = xml.read()?;
             for id in doc.element_ids() {
-                let element = doc.node(id)?.element().unwrap();
-                if element.name.uri == WP && element.name.local == "docPr" {
-                    max = max.max(element.attribute("", "id").and_then(|v| v.parse().ok()).unwrap_or(0));
-                }
+                let element = doc.element(id)?;
+                if element.name.expanded() == (WP, "docPr") { max = max.max(element.attribute("", "id").and_then(|v| v.parse().ok()).unwrap_or(0)); }
             }
         }
         package.next_drawing_id = max + 1;
@@ -94,15 +92,15 @@ pub fn add(
 ) -> Result<Xml> {
     let sniffed = sniff(data);
     let Some(content_type) = content_type.or(sniffed.as_ref().map(|s| s.content_type)) else {
-        return Err(Error::Invalid("Unrecognised image format; supply content_type, width and height".into()));
+        return Err(invalid("Unrecognised image format; supply content_type, width and height"));
     };
     let natural = sniffed.as_ref().filter(|s| s.width > 0 && s.height > 0).map(|s| (emu(s.width, s.dpi_x), emu(s.height, s.dpi_y)));
     let (width, height) = match (width, height, natural) {
         (Some(width), Some(height), _) => (width, height), (Some(width), None, Some((nw, nh))) => (width, width * nh / nw),
         (None, Some(height), Some((nw, nh))) => (height * nw / nh, height), (None, None, Some(size)) => size,
-        _ => return Err(Error::Invalid("Image extents are required when the format is not recognised".into()))
+        _ => return Err(invalid("Image extents are required when the format is not recognised"))
     };
-    if width <= 0 || height <= 0 { return Err(Error::Invalid("Image extents must be positive EMUs".into())); }
+    if width <= 0 || height <= 0 { return Err(invalid("Image extents must be positive EMUs")); }
     let drawing_id = next_drawing_id(package)?;
     let extension = match content_type {
         "image/png" => "png", "image/jpeg" => "jpeg", "image/gif" => "gif", "image/tiff" => "tiff", "image/svg+xml" => "svg", "image/bmp" => "bmp", _ => "bin"
@@ -110,7 +108,7 @@ pub fn add(
     let mut doc = xml::parse_bytes(DRAWING)?;
     let mut blip = doc.root;
     for id in doc.element_ids() {
-        match doc.node(id)?.element().unwrap().name.local.as_str() {
+        match doc.element(id)?.name.local.as_str() {
             "extent" | "ext" => {
                 doc.set_attribute(id, "", "cx", &width.to_string(), None)?;
                 doc.set_attribute(id, "", "cy", &height.to_string(), None)?;
@@ -125,15 +123,9 @@ pub fn add(
         }
     }
     let directory = package.main_part().rsplit_once('/').map_or("", |(dir, _)| dir);
-    let names: HashSet<_> = package.part_names().into_iter().map(|name| name.to_lowercase()).collect();
-    let mut index = 1;
-    let mut uri = format!("{directory}/media/image{index}.{extension}");
-    while names.contains(&uri.to_lowercase()) {
-        index += 1;
-        uri = format!("{directory}/media/image{index}.{extension}");
-    }
+    let uri = package.unused_uri(|n| format!("{directory}/media/image{}.{extension}", n + 1));
     package.add_part(&uri, content_type, data)?;
-    let relationship = package.add_relationship(source, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", &uri, "Internal", None)?;
-    doc.set_attribute_ns(blip, "http://schemas.openxmlformats.org/officeDocument/2006/relationships", "embed", &relationship, "r")?;
+    let relationship = package.add_relationship(source, &format!("{R}/image"), &uri, "Internal", None)?;
+    doc.set_attribute_ns(blip, R, "embed", &relationship, "r")?;
     Ok(Xml::from_document(doc))
 }

@@ -3,6 +3,8 @@ use std::{fmt, io};
 #[derive(Debug)]
 pub enum Error { Invalid(String), Unsupported(String), Missing(String), Stale(String), Index(String), Io(io::Error) }
 pub type Result<T> = std::result::Result<T, Error>;
+pub(crate) fn invalid(message: impl ToString) -> Error { Error::Invalid(message.to_string()) }
+pub(crate) fn unsupported(message: impl ToString) -> Error { Error::Unsupported(message.to_string()) }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

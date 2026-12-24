@@ -27,7 +27,7 @@ fn native_edit_review_save_and_invalidate_share_one_document() -> Result<()> {
     assert_eq!(Story::new_native(other_handle, body, View::Original)?.text_native()?, "old clause");
     assert_eq!(xml.edit(|doc| revisions::apply_all(doc, body, true))?, 2);
     let report = oxml::schema::analyze_tree(&xml, "Microsoft365", &Default::default(), None, false)?;
-    assert_eq!(report["issues"].as_array().unwrap().len(), 0);
+    assert!(report.issues.is_empty());
 
     let note = Footnotes::new(package.clone()).create(vec![])?;
     let paragraph = { let doc = xml.read()?; text::child(&doc, body, "p").unwrap() };

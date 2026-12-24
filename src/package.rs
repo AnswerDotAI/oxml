@@ -1,6 +1,6 @@
-use crate::error::{Error, Result};
-use crate::schema;
-use crate::xml::{self, check_local, xml_char, Attribute, Document, Element, Name, NodeKind};
+use crate::error::{invalid, Error, Result};
+use crate::schema::{namespace, s, schema};
+use crate::xml::{self, check_local, escaped, xml_char, Attribute, Document, Element, Name, NodeKind};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::{BTreeMap, HashSet};
@@ -26,7 +26,6 @@ const MAX_TOTAL: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
 const MAX_METADATA: u64 = 8 * 1024 * 1024;
 
-fn invalid(message: impl ToString) -> Error { Error::Invalid(message.to_string()) }
 fn zip_error(error: impl std::fmt::Display) -> Error { invalid(format!("Invalid or unsupported ZIP archive: {error}")) }
 
 // This preflight does not read ZIP entries. zip-rs silently deduplicates its index, so
@@ -172,8 +171,11 @@ fn records(doc: &Document) -> impl Iterator<Item = (usize, &Element)> {
     })
 }
 
+fn is_office_document(kind: &str) -> bool { [OFFICE_REL, STRICT_REL].contains(&kind) }
+fn is_signature(kind: &str) -> bool { kind.contains("/digital-signature/") }
+
 fn append_record(doc: &mut Document, local: &str, attributes: &[(&str, &str)]) -> Result<()> {
-    let root = doc.node(doc.root)?.element().unwrap();
+    let root = doc.element(doc.root)?;
     let name = Name { uri: root.name.uri.clone(), prefix: root.name.prefix.clone(), local: local.into() };
     let attributes = attributes.iter()
         .map(|&(local, value)| Attribute { name: Name { uri: String::new(), prefix: String::new(), local: local.into() }, value: value.into() }).collect();
@@ -190,67 +192,72 @@ pub struct PackageData {
     signed: bool, loaded: BTreeMap<String, (Xml, u64)>, generations: BTreeMap<String, u64>, pub(crate) next_drawing_id: u32
 }
 
+/// Check every ZIP entry and map each part's lowercase name to the name it has in the archive.
+fn read_names(data: &[u8], archive: &mut ZipArchive<Cursor<Arc<[u8]>>>) -> Result<BTreeMap<String, String>> {
+    let mut names = BTreeMap::new();
+    let (mut total, mut ranges) = (0_u64, Vec::new());
+    let central = archive.central_directory_start();
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i).map_err(zip_error)?;
+        if entry.encrypted() { return Err(invalid("Encrypted ZIP entries are unsupported")); }
+        if entry.is_symlink() { return Err(invalid("Symlink ZIP entries are forbidden")); }
+        if !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
+            return Err(invalid("Only Stored and Deflated ZIP entries are supported"));
+        }
+        let header = |start: u64, len: usize| usize::try_from(start).ok().and_then(|start| data.get(start..start.saturating_add(len)));
+        let local = header(entry.header_start(), 30).ok_or_else(|| invalid("Truncated ZIP local header"))?;
+        let central_header = header(entry.central_header_start(), 46).ok_or_else(|| invalid("Truncated ZIP central header"))?;
+        let name_len = u16::from_le_bytes([local[26], local[27]]) as usize;
+        if !local.starts_with(b"PK\x03\x04") || local[6..10] != central_header[8..12] || header(entry.header_start() + 30, name_len) != Some(entry.name_raw()) {
+            return Err(invalid("ZIP local-header name, flags or compression method disagrees with the central directory"));
+        }
+        let name = entry.name().map_err(zip_error)?;
+        if str::from_utf8(entry.name_raw()).ok() != Some(name.as_ref()) { return Err(invalid("Non-UTF-8 ZIP entry names are unsupported")); }
+        let uri = format!("/{name}");
+        let part = uri.strip_suffix('/').unwrap_or(&uri);
+        part_uri(part)?;
+        if names.insert(part.to_ascii_lowercase(), uri).is_some() { return Err(invalid("Duplicate/equivalent OPC part names are forbidden")); }
+        if entry.size() > MAX_PART { return Err(invalid("ZIP entry exceeds the 256 MiB uncompressed limit")); }
+        total += entry.size();
+        if total > MAX_TOTAL { return Err(invalid("Archive exceeds the 1 GiB uncompressed limit")); }
+        let start = entry.data_start().ok_or_else(|| invalid("Missing ZIP payload offset"))?;
+        let end = start.checked_add(entry.compressed_size()).ok_or_else(|| invalid("ZIP offset overflow"))?;
+        if end > central || entry.header_start() >= start { return Err(invalid("Invalid ZIP entry bounds")); }
+        ranges.push((entry.header_start(), end));
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) { return Err(invalid("Overlapping ZIP entries are forbidden")); }
+    // Directories are ZIP records, not OPC parts; preserve them only as raw entries.
+    names.retain(|_, uri| !uri.ends_with('/'));
+    Ok(names)
+}
+
 impl PackageData {
     pub fn open(data: &[u8]) -> Result<Self> {
         let count = zip_entry_count(data)?;
         let original: Arc<[u8]> = data.into();
         let mut archive = ZipArchive::new(Cursor::new(original.clone())).map_err(zip_error)?;
         if archive.len() != count { return Err(invalid("Duplicate ZIP entry names are forbidden")); }
-        if archive.offset() != 0 { return Err(invalid("Prefixed/self-extracting ZIP archives are unsupported")); }
-        let (mut names, mut directories) = (BTreeMap::new(), Vec::new());
-        let (mut total, mut ranges) = (0_u64, Vec::new());
-        let central = archive.central_directory_start();
-        for i in 0..archive.len() {
-            let entry = archive.by_index_raw(i).map_err(zip_error)?;
-            if entry.encrypted() { return Err(invalid("Encrypted ZIP entries are unsupported")); }
-            if entry.is_symlink() { return Err(invalid("Symlink ZIP entries are forbidden")); }
-            if !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
-                return Err(invalid("Only Stored and Deflated ZIP entries are supported"));
-            }
-            let local_start = usize::try_from(entry.header_start()).map_err(invalid)?;
-            let central_start = usize::try_from(entry.central_header_start()).map_err(invalid)?;
-            let local = data.get(local_start..local_start.saturating_add(30)).ok_or_else(|| invalid("Truncated ZIP local header"))?;
-            let central_header = data.get(central_start..central_start.saturating_add(46)).ok_or_else(|| invalid("Truncated ZIP central header"))?;
-            let local_name_start = local_start + 30;
-            let local_name_end = local_name_start + u16::from_le_bytes([local[26], local[27]]) as usize;
-            if !local.starts_with(b"PK\x03\x04") || local[6..10] != central_header[8..12]
-                || data.get(local_name_start..local_name_end) != Some(entry.name_raw()) {
-                    return Err(invalid("ZIP local-header name, flags or compression method disagrees with the central directory"));
-                }
-            let name = entry.name().map_err(zip_error)?;
-            if str::from_utf8(entry.name_raw()).ok() != Some(name.as_ref()) { return Err(invalid("Non-UTF-8 ZIP entry names are unsupported")); }
-            let uri = format!("/{}", name.strip_suffix('/').unwrap_or(name.as_ref()));
-            part_uri(&uri)?;
-            if entry.is_dir() { directories.push(uri.to_ascii_lowercase()); }
-            if names.insert(uri.to_ascii_lowercase(), uri).is_some() { return Err(invalid("Duplicate/equivalent OPC part names are forbidden")); }
-            if entry.size() > MAX_PART { return Err(invalid("ZIP entry exceeds the 256 MiB uncompressed limit")); }
-            total = total.checked_add(entry.size()).ok_or_else(|| invalid("ZIP size overflow"))?;
-            if total > MAX_TOTAL { return Err(invalid("Archive exceeds the 1 GiB uncompressed limit")); }
-            let start = entry.data_start().ok_or_else(|| invalid("Missing ZIP payload offset"))?;
-            let end = start.checked_add(entry.compressed_size()).ok_or_else(|| invalid("ZIP offset overflow"))?;
-            if end > central || entry.header_start() >= start { return Err(invalid("Invalid ZIP entry bounds")); }
-            ranges.push((entry.header_start(), end));
-        }
-        ranges.sort_unstable();
-        if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) { return Err(invalid("Overlapping ZIP entries are forbidden")); }
-        // Directories are ZIP records, not OPC parts; preserve them only as raw entries.
-        for uri in directories { names.remove(&uri); }
+        let names = read_names(data, &mut archive)?;
         let mut package = Self { original, archive, names, changes: BTreeMap::new(), main: String::new(), signed: false, loaded: BTreeMap::new(),
             generations: BTreeMap::new(), next_drawing_id: 0 };
-        let types = package.metadata(TYPES)?;
-        package.signed = records(&*types.read()?).any(|(_, r)| r.attribute("", "ContentType").is_some_and(|s| s.contains("digital-signature")));
-        for uri in package.part_names() {
-            if uri.to_ascii_lowercase().starts_with("/_xmlsignatures/") { package.signed = true; }
-            if let Some(source) = rels_source(&uri) {
-                for rel in package.rels(&source)? { if rel.kind.contains("/digital-signature/") { package.signed = true; } }
-            }
-        }
-        let mains: Vec<_> = package.rels("/")?.into_iter().filter(|r| r.kind == OFFICE_REL || r.kind == STRICT_REL).collect();
-        if mains.len() != 1 || mains[0].mode != "Internal" { return Err(invalid("DOCX needs exactly one internal officeDocument package relationship")); }
-        package.main = package.existing(&resolve_target("/", &mains[0].target)?)?;
-        let main = package.main.clone();
-        if package.content_type(&main)? != MAIN_CT { return Err(invalid("The officeDocument part is not a DOCX document main part")); }
+        package.signed = package.has_signature()?;
+        let mains = package.rels("/", |r| r.attribute("", "Type").is_some_and(is_office_document) && r.attribute("", "TargetMode") != Some("External"))?;
+        let [main] = mains.as_slice() else { return Err(invalid("DOCX needs exactly one internal officeDocument package relationship")) };
+        package.main = package.relationship_target("/", &main.target)?;
+        if package.content_type(&package.main.clone())? != MAIN_CT { return Err(invalid("The officeDocument part is not a DOCX document main part")); }
         Ok(package)
+    }
+
+    fn has_signature(&mut self) -> Result<bool> {
+        let types = self.metadata(TYPES)?;
+        let mut signed = records(&*types.read()?).any(|(_, r)| r.attribute("", "ContentType").is_some_and(|s| s.contains("digital-signature")));
+        for uri in self.part_names() {
+            signed |= uri.to_ascii_lowercase().starts_with("/_xmlsignatures/");
+            // Reads every set of relationships, so opening a package checks them all.
+            if let Some(source) = rels_source(&uri) { signed |= !self.rels(&source, |r| r.attribute("", "Type").is_some_and(is_signature))?.is_empty(); }
+        }
+        Ok(signed)
     }
 
     pub fn existing(&self, uri: &str) -> Result<String> {
@@ -321,12 +328,13 @@ impl PackageData {
         Ok(xml)
     }
 
-    fn rels(&mut self, source: &str) -> Result<Vec<Relationship>> {
+    /// The relationships of `source` whose record passes `keep`.
+    fn rels(&mut self, source: &str, keep: impl Fn(&Element) -> bool) -> Result<Vec<Relationship>> {
         let uri = rels_uri(source)?;
         if self.existing(&uri).is_err() { return Ok(Vec::new()); }
         let xml = self.metadata(&uri)?;
         let doc = xml.read()?;
-        Ok(records(&doc).map(|(node_id, record)| {
+        Ok(records(&doc).filter(|(_, record)| keep(record)).map(|(node_id, record)| {
             let get = |name| record.attribute("", name).unwrap().to_string();
             Relationship { node_id, id: get("Id"), kind: get("Type"), target: get("Target"),
                 mode: record.attribute("", "TargetMode").unwrap_or("Internal").into() }
@@ -447,7 +455,8 @@ impl PackageData {
 
     pub fn main_part(&self) -> &str { &self.main }
 
-    pub fn resolve_part(&self, uri: &str) -> Result<String> { self.existing(uri) }
+    /// The first of the numbered names that no part has.
+    pub(crate) fn unused_uri(&self, name: impl Fn(usize) -> String) -> String { (0..).map(name).find(|uri| self.existing(uri).is_err()).unwrap() }
 
     pub fn part_names(&self) -> Vec<String> { self.names.values().filter(|n| self.changes.get(*n) != Some(&None)).cloned().collect() }
 
@@ -516,7 +525,7 @@ impl PackageData {
         for rel_uri in self.part_names() {
             let Some(source) = rels_source(&rel_uri) else { continue };
             if rel_uri.eq_ignore_ascii_case(&own_rels) { continue; }
-            let inbound = self.rels(&source)?.into_iter()
+            let inbound = self.rels(&source, |_| true)?.into_iter()
                 .filter(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&name))).map(|r| r.node_id)
                 .collect();
             removals.push((self.metadata(&rel_uri)?, inbound));
@@ -534,14 +543,27 @@ impl PackageData {
     /// The part owning a set of relationships, or `/` for the package itself.
     fn relationship_source(&self, uri: &str) -> Result<String> { if uri == "/" { Ok("/".into()) } else { self.existing(uri) } }
 
-    pub fn relationships(&mut self, source_uri: &str) -> Result<Vec<Relationship>> { let source = self.relationship_source(source_uri)?; self.rels(&source) }
+    pub fn relationships(&mut self, source_uri: &str) -> Result<Vec<Relationship>> {
+        let source = self.relationship_source(source_uri)?;
+        self.rels(&source, |_| true)
+    }
+
+    pub fn relationship(&mut self, source_uri: &str, id: &str) -> Result<Option<Relationship>> {
+        let source = self.relationship_source(source_uri)?;
+        Ok(self.rels(&source, |r| r.attribute("", "Id") == Some(id))?.pop())
+    }
+
+    /// The parts that `source_uri` relates to internally as `kind`.
+    fn targets(&mut self, source_uri: &str, kind: &str) -> Result<Vec<String>> {
+        let source = self.relationship_source(source_uri)?;
+        let rels = self.rels(&source, |r| r.attribute("", "Type") == Some(kind))?;
+        rels.iter().filter(|r| r.mode == "Internal").map(|r| self.relationship_target(&source, &r.target)).collect()
+    }
 
     pub fn relationship_part(&mut self, source_uri: &str, relationship_id: &str) -> Result<Option<String>> {
-        let source = self.relationship_source(source_uri)?;
-        let rel =
-            self.rels(&source)?.into_iter().find(|r| r.id == relationship_id).ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
+        let rel = self.relationship(source_uri, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
         if rel.mode == "External" { return Ok(None); }
-        Ok(Some(self.relationship_target(&source, &rel.target)?))
+        self.relationship_target(source_uri, &rel.target).map(Some)
     }
 
     // Resolve an already-read internal relationship.
@@ -553,8 +575,8 @@ impl PackageData {
     pub fn relationship_id(&mut self, source_uri: &str, target_uri: &str) -> Result<String> {
         let source = self.relationship_source(source_uri)?;
         let target = self.existing(target_uri)?;
-        let rel =
-            self.rels(&source)?.into_iter().find(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&target)));
+        let rel = self.rels(&source, |_| true)?.into_iter()
+            .find(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&target)));
         rel.map(|r| r.id).ok_or_else(|| Error::Missing("No relationship to that part in this scope".into()))
     }
 
@@ -566,12 +588,10 @@ impl PackageData {
         if !["Internal", "External"].contains(&target_mode) { return Err(invalid("TargetMode must be Internal or External")); }
         if !relationship_type.contains(':') || relationship_type.chars().any(|c| c.is_whitespace() || !xml_char(c)) || target.is_empty()
             || target.chars().any(|c| c.is_whitespace() || !xml_char(c)) { return Err(invalid("Invalid relationship type or target")); }
-        if relationship_type.contains("/digital-signature/") { return Err(invalid("Creating digital signatures is unsupported")); }
-        if source == "/" && [OFFICE_REL, STRICT_REL].contains(&relationship_type) {
-            return Err(invalid("The DOCX already has its officeDocument relationship"));
-        }
+        if is_signature(relationship_type) { return Err(invalid("Creating digital signatures is unsupported")); }
+        if source == "/" && is_office_document(relationship_type) { return Err(invalid("The DOCX already has its officeDocument relationship")); }
         if target_mode == "Internal" { self.existing(&resolve_target(&source, target)?)?; }
-        let rels = self.rels(&source)?;
+        let rels = self.rels(&source, |_| true)?;
         let used: HashSet<_> = rels.iter().map(|r| r.id.as_str()).collect();
         let id = relationship_id.map(str::to_string).unwrap_or_else(|| (1..).map(|n| format!("rId{n}")).find(|id| !used.contains(id.as_str())).unwrap());
         check_local(&id)?;
@@ -589,65 +609,44 @@ impl PackageData {
     pub fn remove_relationship(&mut self, source_uri: &str, relationship_id: &str) -> Result<()> {
         self.editable()?;
         let source = self.relationship_source(source_uri)?;
-        let rels = self.rels(&source)?;
-        let rel = rels.iter().find(|r| r.id == relationship_id).ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
-        if source == "/" && [OFFICE_REL, STRICT_REL].contains(&rel.kind.as_str()) {
-            return Err(invalid("The main officeDocument relationship cannot be removed"));
-        }
+        let rel = self.relationship(&source, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
+        if source == "/" && is_office_document(&rel.kind) { return Err(invalid("The main officeDocument relationship cannot be removed")); }
         self.metadata(&rels_uri(&source)?)?.edit(|doc| doc.remove(rel.node_id))
     }
 
     pub fn set_custom_xml(&mut self, item_id: &str, data: &[u8], schema_uri: Option<&str>) -> Result<String> {
-        let schema = schema::schema();
-        let item_rel = schema["parts"]["CustomXmlPart"]["RelationshipType"].as_str().unwrap();
-        let props_info = &schema["parts"]["CustomXmlPropertiesPart"];
-        let props_rel = props_info["RelationshipType"].as_str().unwrap();
-        let props_type = props_info["ContentType"].as_str().unwrap();
-        let ds = schema["namespaces"]["ds"].as_str().unwrap();
+        let parts = &schema()["parts"];
+        let (item_rel, props_info) = (s(&parts["CustomXmlPart"]["RelationshipType"]), &parts["CustomXmlPropertiesPart"]);
+        let props_rel = s(&props_info["RelationshipType"]);
+        let ds = namespace("ds");
         let item_id = item_id.to_uppercase();
         let main = self.main.clone();
-        for rel in self.relationships(&main)? {
-            if rel.kind != item_rel || rel.mode == "External" { continue; }
-            let item = self.relationship_target(&main, &rel.target)?;
-            for rel in self.relationships(&item)? {
-                if rel.kind != props_rel || rel.mode == "External" { continue; }
-                let props = self.relationship_target(&item, &rel.target)?;
+        for item in self.targets(&main, item_rel)? {
+            for props in self.targets(&item, props_rel)? {
                 let xml = self.load_xml(&props)?;
-                let matches = {
-                    let doc = xml.read()?;
-                    doc.node(doc.root)?.element().unwrap().attribute(ds, "itemID").is_some_and(|v| v.to_uppercase() == item_id)
-                };
-                if matches { self.replace_part(&item, data)?; return Ok(item); }
+                if xml.attribute(xml.root()?, ds, "itemID")?.is_some_and(|v| v.to_uppercase() == item_id) { self.replace_part(&item, data)?; return Ok(item); }
             }
         }
-        let n = (1..).find(|n| self.existing(&format!("/customXml/item{n}.xml")).is_err() && self.existing(&format!("/customXml/itemProps{n}.xml")).is_err())
-            .unwrap();
-        let (item, props) = (format!("/customXml/item{n}.xml"), format!("/customXml/itemProps{n}.xml"));
-        let element = |local: &str| Element { name: Name { uri: ds.into(), local: local.into(), prefix: "ds".into() }, attributes: Vec::new(),
-            namespaces: vec![("ds".into(), ds.into())].into() };
-        let mut properties = Document::from_element(element("datastoreItem"));
-        properties.set_attribute(properties.root, ds, "itemID", &item_id, Some("ds"))?;
-        if let Some(uri) = schema_uri {
-            let refs = properties.add(Some(properties.root), NodeKind::Element(element("schemaRefs")))?;
-            let reference = properties.add(Some(refs), NodeKind::Element(element("schemaRef")))?;
-            properties.set_attribute(reference, ds, "uri", uri, Some("ds"))?;
-        }
-        let properties = properties.serialize()?;
+        let refs = schema_uri.map_or(String::new(), |uri| format!(r#"<ds:schemaRefs><ds:schemaRef ds:uri="{}"/></ds:schemaRefs>"#, escaped(uri, true)));
+        let properties = format!(r#"<ds:datastoreItem xmlns:ds="{ds}" ds:itemID="{}">{refs}</ds:datastoreItem>"#, escaped(&item_id, true));
+        let properties = xml::parse_bytes(properties.as_bytes())?.serialize()?;
+        let uris = |n| (format!("/customXml/item{n}.xml"), format!("/customXml/itemProps{n}.xml"));
+        let (item, props) = (1..).map(uris).find(|(item, props)| self.existing(item).is_err() && self.existing(props).is_err()).unwrap();
         self.add_part(&item, "application/xml", data)?;
-        self.add_part(&props, props_type, &properties)?;
+        self.add_part(&props, s(&props_info["ContentType"]), properties.as_bytes())?;
         self.add_relationship(&item, props_rel, &props, "Internal", None)?;
         self.add_relationship(&main, item_rel, &item, "Internal", None)?;
         Ok(item)
     }
 
+    /// Write a temporary file beside `path`, then put it in place.
     pub fn save(&mut self, path: &Path) -> Result<()> {
         let data = self.output()?;
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&data)?;
+        let mut temporary = tempfile::Builder::new().make_in(path.parent().unwrap_or(path), |path| fs::File::create_new(path))?;
         if let Ok(metadata) = fs::metadata(path) { temporary.as_file().set_permissions(metadata.permissions())?; }
+        temporary.write_all(&data)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(path).map_err(|error| Error::Io(error.error))?;
+        temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 }
@@ -660,6 +659,12 @@ impl Package {
     pub fn lock(&self) -> Result<MutexGuard<'_, PackageData>> { self.state.lock().map_err(|_| invalid("Package state lock was poisoned")) }
     pub fn from_bytes(data: &[u8]) -> Result<Self> { Ok(Self { state: Arc::new(Mutex::new(PackageData::open(data)?)) }) }
     pub fn to_bytes(&self) -> Result<Vec<u8>> { self.lock()?.output() }
+    /// The main document's live XML.
+    pub fn main_xml(&self) -> Result<Xml> {
+        let mut state = self.lock()?;
+        let main = state.main.clone();
+        state.load_xml(&main)
+    }
 }
 #[pymethods]
 impl Package {

@@ -1,5 +1,3 @@
-use pyo3::prelude::*;
-use xml::Xml;
 pub mod comments;
 pub mod compare;
 pub mod definitions;
@@ -17,65 +15,24 @@ pub mod tables;
 pub mod text;
 pub mod xml;
 
-#[pymodule]
-fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Xml>()?;
-    m.add_class::<package::Package>()?;
-    m.add_class::<package::Part>()?;
-    m.add_class::<text::Story>()?;
-    m.add_class::<text::Range>()?;
-    m.add_class::<definitions::Style>()?;
-    m.add_class::<definitions::Level>()?;
-    m.add_class::<definitions::NumberingInstance>()?;
-    m.add_class::<tables::Table>()?;
-    m.add_class::<comments::Comments>()?;
-    m.add_class::<comments::Comment>()?;
-    m.add_class::<footnotes::Footnotes>()?;
-    m.add_class::<footnotes::Footnote>()?;
-    m.add_class::<links::Bookmarks>()?;
-    m.add_class::<links::Bookmark>()?;
-    m.add_class::<links::Hyperlinks>()?;
-    m.add_class::<links::Hyperlink>()?;
-    m.add_class::<properties::Properties>()?;
-    m.add_class::<properties::Settings>()?;
-    m.add_function(wrap_pyfunction!(links::field, m)?)?;
-    m.add_function(wrap_pyfunction!(links::bookmark_name, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::child_of_type, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::on_off_attributes, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::style_items, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::style_get, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::style_find, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::style_add, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::numbering_items, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::numbering_get, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::numbering_add, m)?)?;
-    m.add_function(wrap_pyfunction!(definitions::numbering_insert, m)?)?;
-    m.add_function(wrap_pyfunction!(text::split, m)?)?;
-    m.add_function(wrap_pyfunction!(text::join_pair, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::namespace_bindings, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::facade_enums, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::facade_types, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::analyze, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::element_type, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::check_element_type, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::elements_of_type, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::count_elements, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::reorder_children, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::typed_attribute, m)?)?;
-    m.add_function(wrap_pyfunction!(schema::set_typed_attribute, m)?)?;
-    m.add_function(wrap_pyfunction!(package_schema::declared_part, m)?)?;
-    m.add_function(wrap_pyfunction!(package_schema::add_declared_part, m)?)?;
-    m.add_function(wrap_pyfunction!(package_schema::package_stories, m)?)?;
-    m.add_function(wrap_pyfunction!(package_schema::validate_package, m)?)?;
-    m.add_function(wrap_pyfunction!(revisions::revision_ids, m)?)?;
-    m.add_function(wrap_pyfunction!(revisions::revision_info, m)?)?;
-    m.add_function(wrap_pyfunction!(revisions::revision_properties, m)?)?;
-    m.add_function(wrap_pyfunction!(revisions::revision_apply, m)?)?;
-    m.add_function(wrap_pyfunction!(revisions::revisions_apply, m)?)?;
-    m.add_function(wrap_pyfunction!(revisions::revisions_replace, m)?)?;
-    m.add_function(wrap_pyfunction!(revisions::revisions_format, m)?)?;
-    m.add_function(wrap_pyfunction!(compare::compare, m)?)?;
-    m.add_function(wrap_pyfunction!(importing::import_content, m)?)?;
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    Ok(())
+#[pyo3::pymodule]
+mod _core {
+    #[pymodule_export]
+    use crate::definitions::{
+        numbering_add, numbering_get, numbering_insert, numbering_items, style_add, style_find, style_get, style_items, Level, NumberingInstance, Style,
+    };
+    #[pymodule_export] use crate::links::{bookmark_name, field, Bookmark, Bookmarks, Hyperlink, Hyperlinks};
+    #[pymodule_export] use crate::package::{Package, Part};
+    #[pymodule_export] use crate::package_schema::{add_declared_part, declared_part, package_stories, validate_package};
+    #[pymodule_export] use crate::properties::{Properties, Settings};
+    #[pymodule_export]
+    use crate::revisions::{revision_apply, revision_ids, revision_info, revision_properties, revisions_apply, revisions_format, revisions_replace};
+    #[pymodule_export]
+    use crate::schema::{
+        analyze, check_element_type, child_of_type, count_elements, element_type, elements_of_type, facade_enums, facade_types, namespace_bindings,
+        on_off_attributes, reorder_children, set_typed_attribute, typed_attribute,
+    };
+    #[pymodule_export] use crate::{comments::{Comment, Comments}, compare::compare, footnotes::{Footnote, Footnotes}, importing::import_content};
+    #[pymodule_export] use crate::{tables::Table, text::{join_pair, split, Range, Story}, xml::Xml};
+    #[allow(non_upper_case_globals)] #[pymodule_export] const __version__: &str = env!("CARGO_PKG_VERSION");
 }
