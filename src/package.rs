@@ -279,11 +279,15 @@ impl PackageData {
     pub fn data(&self, uri: &str) -> Result<Vec<u8>> {
         let name = self.existing(uri)?;
         if let Some((xml, _)) = self.loaded.get(&name) { return xml.to_bytes(); }
-        if let Some(Some(data)) = self.changes.get(&name) { return Ok(data.clone()); }
+        self.stored_data(&name)
+    }
+
+    fn stored_data(&self, name: &str) -> Result<Vec<u8>> {
+        if let Some(Some(data)) = self.changes.get(name) { return Ok(data.clone()); }
         let mut archive = self.archive.clone();
         let mut entry = archive.by_name(&name[1..]).map_err(zip_error)?;
         let mut data = Vec::new();
-        read_entry(&mut entry, &name, &mut data)?;
+        read_entry(&mut entry, name, &mut data)?;
         Ok(data)
     }
 
@@ -325,7 +329,7 @@ impl PackageData {
     fn metadata(&mut self, uri: &str) -> Result<Xml> {
         let name = self.existing(uri)?;
         if let Some((xml, _)) = self.loaded.get(&name) { return Ok(xml.clone()); }
-        let xml = Xml::from_bytes_limited(&self.data(&name)?, MAX_METADATA as usize, 129)?;
+        let xml = Xml::from_bytes_limited(&self.stored_data(&name)?, MAX_METADATA as usize, 129)?;
         check_metadata(&*xml.read()?, rels_source(&name).as_deref())?;
         self.loaded.insert(name, (xml.clone(), 0));
         Ok(xml)
@@ -366,7 +370,7 @@ impl PackageData {
         let name = self.existing(uri)?;
         if is_metadata(&name) { return Err(invalid("Use scoped content-type and relationship APIs for package metadata")); }
         if let Some((xml, _)) = self.loaded.get(&name) { return Ok(xml.clone()); }
-        let xml = Xml::new(&self.data(&name)?)?;
+        let xml = Xml::new(&self.stored_data(&name)?)?;
         xml.set_read_only(self.signed);
         self.loaded.insert(name, (xml.clone(), 0));
         Ok(xml)
@@ -734,7 +738,6 @@ impl Part {
         if state.generations.get(&self.uri).copied().unwrap_or(0) != self.generation {
             return Err(Error::Stale("Package part was removed or replaced".into()));
         }
-        state.existing(&self.uri)?;
         Ok(state)
     }
 }

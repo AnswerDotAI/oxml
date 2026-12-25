@@ -74,16 +74,11 @@ class Document:
 
 class Package:
     "Low-level OPC ZIP container owning parts, content types, and relationships."
-    def __init__(self, data:bytes): self._native = _core.Package(data)
-    @classmethod
-    def _from_native(cls, native):
-        package = cls.__new__(cls)
-        package._native = native
-        return package
+    def __init__(self, data:bytes|_core.Package): self._native = data if isinstance(data, _core.Package) else _core.Package(data)
     @classmethod
     def open(cls, path): return cls(Path(path).read_bytes())
     @classmethod
-    def new(cls): return cls._from_native(_core.Package.new())
+    def new(cls): return cls(_core.Package.new())
     @property
     def main_part(self): return self._native.main_part
     def part_names(self): return self._native.part_names()
