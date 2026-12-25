@@ -146,8 +146,10 @@ def test_utf16_opc_metadata_rewrites_as_utf8():
     assert Package(package.bytes()).read_part('/new.bin') == b'opaque'
 
 
-@pytest.mark.parametrize('kind', ['misplaced_declaration', 'bad_name', 'literal_angle', 'unseparated_attributes', 'encoding_mismatch'])
-def test_malformed_control_xml_is_refused(kind):
+@pytest.mark.parametrize('kind, match', [
+    ('misplaced_declaration', None), ('bad_name', None), ('literal_angle', None),
+    ('unseparated_attributes', None), ('encoding_mismatch', None), ('too_deep', 'depth limit of 129')])
+def test_malformed_control_xml_is_refused(kind, match):
     original = Package.new().bytes()
     ct = entries(original)['[Content_Types].xml']
     malformed = {
@@ -156,8 +158,9 @@ def test_malformed_control_xml_is_refused(kind):
         'literal_angle': ct.replace(b'<Types ', b'<Types extra="a<b" '),
         'unseparated_attributes': ct.replace(b'<Types ', b'<Types a="1"b="2" '),
         'encoding_mismatch': b'<?xml version="1.0" encoding="UTF-16"?>' + ct,
+        'too_deep': ct.replace(b'</Types>', b'<x:a xmlns:x="urn:x">' * 129 + b'</x:a>' * 129 + b'</Types>'),
     }[kind]
-    with pytest.raises(ValueError): Package(rewrite(original, [('[Content_Types].xml', malformed)]))
+    with pytest.raises(ValueError, match=match): Package(rewrite(original, [('[Content_Types].xml', malformed)]))
 
 
 def test_signed_pass_through_only(tmp_path):
