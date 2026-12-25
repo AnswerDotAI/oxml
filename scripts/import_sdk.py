@@ -14,8 +14,8 @@ SIMPLE_SOURCE = 'gen/DocumentFormat.OpenXml.Generator.Models/Generators/Elements
 # Literal attributes in src/DocumentFormat.OpenXml/Schema/Wordprocessing/CustomXmlElement.cs, ConfigureMetadata.
 # Other inherited base knowledge remains explicitly unresolved; this is not a C# metadata extractor.
 CUSTOM_XML_ATTRIBUTES = [
-    {'QName': ':uri', 'PropertyName': 'Uri', 'Type': 'StringValue'},
-    {'QName': 'w:element', 'PropertyName': 'Element', 'Type': 'StringValue',
+    {'QName': ':uri', 'Type': 'StringValue'},
+    {'QName': 'w:element', 'Type': 'StringValue',
      'Validators': [{'Name': 'StringValidator', 'Arguments': [{'Name': 'IsNcName', 'Type': 'Boolean', 'Value': 'True'}]}]},
 ]
 
@@ -131,11 +131,12 @@ def _enums(schemas, namespaces, typed_ns):
 
 def _inherit(typ, obj, parent):
     attrs = {a['QName']: a for a in parent.get('attributes', [])}
-    if (obj.get('BaseClass') or '').rpartition('.')[2] == 'CustomXmlElement': attrs.update({a['QName']: a for a in CUSTOM_XML_ATTRIBUTES})
-    for a in obj.get('Attributes', []):
+    declared = obj.get('Attributes', [])
+    if (obj.get('BaseClass') or '').rpartition('.')[2] == 'CustomXmlElement': declared = CUSTOM_XML_ATTRIBUTES + declared
+    for a in declared:
         local = a['QName'].rpartition(':')[2]
         attrs[a['QName']] = {'PropertyName': local[:1].upper() + local[1:], **a}
-    children = set(parent.get('children', [])) | set(obj.get('AdditionalElements', []))
+    children = set(parent.get('children', [])).union(obj.get('AdditionalElements', []))
     children.update(c['Name'] for c in obj.get('Children', []))
     children.update(p['Name'] for p in particles(obj.get('Particle')) if p.get('Name'))
     text = obj.get('IsLeafText', parent.get('is_text', False))
