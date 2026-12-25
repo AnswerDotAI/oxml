@@ -666,16 +666,25 @@ fn process_content(doc: &Document, id: usize) -> bool {
     })
 }
 
+fn mc_issue(issues: &mut Vec<Value>, id: usize, rule: &str, expected: &str, actual: impl Into<Value>) {
+    let provenance = json!({"source":"SDK CompatibilityRuleAttributesValidator / AlternateContentValidator"});
+    issues.push(issue(rule, "markup-compatibility", id, expected, actual, &provenance));
+}
+
+fn requires_prefixes(e: &Element, mut ok: impl FnMut(&str) -> bool) -> bool {
+    let Some(v) = e.attribute("", "Requires") else { return false };
+    let mut prefixes = v.split_whitespace().peekable();
+    prefixes.peek().is_some() && prefixes.all(|p| e.namespace(p).filter(|u| !u.is_empty()).is_some_and(&mut ok))
+}
+
 // SDK CompatibilityRuleAttributesValidator and AlternateContentValidator. Validation never rewrites the stored XML.
 fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
     let e = doc.element(id).unwrap();
-    let provenance = json!({"source":"SDK CompatibilityRuleAttributesValidator / AlternateContentValidator"});
+    if e.name.uri != MC && !e.attributes.iter().any(|a| a.name.uri == MC) { return; }
     let defined = |prefix: &str| e.namespace(prefix).filter(|uri| !uri.is_empty());
     for name in ["Ignorable", "MustUnderstand"] {
-        if let Some(value) = e.attribute(MC, name) {
-            if value.split_whitespace().any(|prefix| defined(prefix).is_none()) {
-                issues.push(issue(&format!("mc-{name}"), "markup-compatibility", id, "declared namespace prefixes", value, &provenance));
-            }
+        if let Some(value) = e.attribute(MC, name).filter(|v| v.split_whitespace().any(|prefix| defined(prefix).is_none())) {
+            mc_issue(issues, id, &format!("mc-{name}"), "declared namespace prefixes", value);
         }
     }
     let local_ignorable: Vec<_> = e.attribute(MC, "Ignorable").unwrap_or("").split_whitespace().filter_map(defined).collect();
@@ -684,35 +693,27 @@ fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
             let valid = !local_ignorable.is_empty() && value.split_whitespace().all(|q| {
                 q.split_once(':').is_some_and(|(prefix, local)| !local.contains(':') && defined(prefix).is_some_and(|uri| local_ignorable.contains(&uri)))
             });
-            if !valid {
-                issues.push(issue(&format!("mc-{name}"), "markup-compatibility", id, "QNames in this element's Ignorable namespaces", value, &provenance));
-            }
+            if !valid { mc_issue(issues, id, &format!("mc-{name}"), "QNames in this element's Ignorable namespaces", value); }
         }
     }
     let wrapper = e.name.uri == MC && ["AlternateContent", "Choice", "Fallback"].contains(&e.name.local.as_str());
+    let has_process_content = e.attribute(MC, "ProcessContent").is_some_and(|v| !v.is_empty());
     for a in &e.attributes {
-        let xml_space = a.name.uri == XML_NS && ["lang", "space"].contains(&a.name.local.as_str());
-        if xml_space && (wrapper || e.attribute(MC, "ProcessContent").is_some_and(|v| !v.is_empty())) {
-            issues.push(issue(
-                "mc-xml-attribute", "markup-compatibility", id, "no xml:lang/xml:space on MC or ProcessContent host", a.name.local.as_str(), &provenance));
+        if a.name.uri == XML_NS && ["lang", "space"].contains(&a.name.local.as_str()) && (wrapper || has_process_content) {
+            mc_issue(issues, id, "mc-xml-attribute", "no xml:lang/xml:space on MC or ProcessContent host", a.name.local.as_str());
         }
         if wrapper && a.name.uri.is_empty() && !(e.name.local == "Choice" && a.name.local == "Requires") {
-            issues.push(issue("mc-unprefixed-attribute", "markup-compatibility", id, "prefixed MC attributes", a.name.local.as_str(), &provenance));
+            mc_issue(issues, id, "mc-unprefixed-attribute", "prefixed MC attributes", a.name.local.as_str());
         }
     }
     if e.name.uri != MC { return; }
     if e.name.local == "Choice" {
-        if !e.attribute("", "Requires").is_some_and(|v| v.split_whitespace().all(|prefix| defined(prefix).is_some())) {
-            issues.push(issue("mc-requires", "markup-compatibility", id, "Requires with declared prefixes", json!(e.attribute("", "Requires")), &provenance));
-        }
+        if !requires_prefixes(e, |_| true) { mc_issue(issues, id, "mc-requires", "Requires with declared prefixes", json!(e.attribute("", "Requires"))); }
     } else if e.name.local == "AlternateContent" {
         let branches = children(doc, id);
-        let mut choices = 0;
-        let mut fallback = false;
-        let mut valid = !branches.is_empty();
+        let (mut choices, mut fallback, mut valid) = (0, false, !branches.is_empty());
         for branch in branches {
-            let b = doc.element(branch).unwrap();
-            match b.name.expanded() {
+            match doc.element(branch).unwrap().name.expanded() {
                 (MC, "Choice") => {
                     valid &= !fallback;
                     choices += 1;
@@ -727,33 +728,30 @@ fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
             }
         }
         if !valid || choices == 0 {
-            issues.push(issue(
-                "mc-content", "markup-compatibility", id, "one or more Choices followed by at most one Fallback", "invalid branch sequence", &provenance));
+            mc_issue(issues, id, "mc-content", "one or more Choices followed by at most one Fallback", "invalid branch sequence");
         }
     }
 }
 
-pub(crate) fn effective(doc: &Document, id: usize, target: &str, skipped: &mut Vec<Value>, issues: &mut Vec<Value>) -> Vec<usize> {
+fn effective(doc: &Document, id: usize, target: &str, mut report: Option<&mut Report>) -> Vec<usize> {
     let mut result = Vec::new();
     for child in children(doc, id) {
-        let n = doc.node(child).unwrap();
-        let e = n.element().unwrap();
+        let e = doc.element(child).unwrap();
         if e.name.expanded() == (MC, "AlternateContent") {
-            mc_validate(doc, child, issues);
+            if let Some(r) = &mut report { mc_validate(doc, child, &mut r.issues); }
             let branches = children(doc, child);
             let find = |fits: &dyn Fn(&Element) -> bool| branches.iter().copied().find(|&branch| fits(doc.element(branch).unwrap()));
-            let supported = |b: &Element| {
-                b.attribute("", "Requires")
-                    .is_some_and(|v| v.split_whitespace().all(|prefix| b.namespace(prefix).is_some_and(|uri| namespace_available(uri, target))))
-            };
+            let supported = |b: &Element| requires_prefixes(b, |uri| namespace_available(uri, target));
             let selected = find(&|b| b.name.expanded() == (MC, "Choice") && supported(b)).or_else(|| find(&|b| b.name.expanded() == (MC, "Fallback")));
-            skipped.push(json!({"reason":"unselected-mc-branches","node":child,
-                "selected":selected.map(|branch| &doc.element(branch).unwrap().name.local)}));
-            if let Some(branch) = selected { result.extend(effective(doc, branch, target, skipped, issues)); }
+            if let Some(r) = &mut report {
+                r.skipped.push(json!({"reason":"unselected-mc-branches","node":child,
+                    "selected":selected.map(|branch| &doc.element(branch).unwrap().name.local)}));
+            }
+            if let Some(branch) = selected { result.extend(effective(doc, branch, target, report.as_deref_mut())); }
         } else if ignorable(doc, child, &e.name.uri)
             && !schema_index().element_versions.get(&e.name.expanded()).is_some_and(|version| Some(*version) <= rank(target)) {
-                if process_content(doc, child) { result.extend(effective(doc, child, target, skipped, issues)); }
-                else { skipped.push(json!({"reason":"ignorable-unknown","node":child})); }
+                if process_content(doc, child) { result.extend(effective(doc, child, target, report.as_deref_mut())); }
+                else if let Some(r) = &mut report { r.skipped.push(json!({"reason":"ignorable-unknown","node":child})); }
             } else { result.push(child); }
     }
     result
@@ -767,7 +765,7 @@ fn path_nodes(doc: &Document, path: &[QName], target: &str) -> Vec<usize> {
         lineage.push(doc.element(id).unwrap().name.expanded());
         if lineage.len() > path.len() { lineage.remove(0); }
         if lineage == path { result.push(id); }
-        for child in effective(doc, id, target, &mut Vec::new(), &mut Vec::new()) { pending.push((child, lineage.clone())); }
+        for child in effective(doc, id, target, None) { pending.push((child, lineage.clone())); }
     }
     result
 }
@@ -911,7 +909,7 @@ impl Analyzer<'_> {
         let mut active = vec![(doc.root, resolve(doc.node(doc.root)?, None))];
         while let Some((id, type_id)) = active.pop() {
             mc_validate(doc, id, &mut self.report.issues);
-            let children = effective(doc, id, target, &mut self.report.skipped, &mut self.report.issues);
+            let children = effective(doc, id, target, Some(&mut self.report));
             let types: Vec<_> = children.iter().map(|&c| resolve(doc.live(c), type_id)).collect();
             // A type with a wildcard accepts children it doesn't name, which then have their own root types.
             let wildcard = type_id.and_then(|id| schema_index().particles.get(id)).is_some_and(Particle::has_any);

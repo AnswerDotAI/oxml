@@ -143,12 +143,8 @@ impl Element {
         };
         if attribute && prefix.is_empty() && !uri.is_empty() { return Err(invalid("Namespaced attributes require a nonempty prefix")); }
         if !prefix.is_empty() && uri.is_empty() { return Err(invalid("An unqualified name cannot have a prefix")); }
-        let bound = self.namespace(prefix);
-        if bound != Some(uri) {
-            if !uri.is_empty() && bound.is_some_and(|old| !old.is_empty()) {
-                return Err(invalid("Namespace binding already exists; use a fresh prefix or explicit declare_namespace"));
-            }
-            check_binding(prefix, uri)?;
+        if !uri.is_empty() && self.namespace(prefix).is_some_and(|old| !old.is_empty() && old != uri) {
+            return Err(invalid("Namespace binding already exists; use a fresh prefix or explicit declare_namespace"));
         }
         Ok(Name { uri: uri.into(), local: local.into(), prefix: prefix.into() })
     }
@@ -387,11 +383,11 @@ impl Document {
         self.sequence_mut(parent)?.push(id);
         Ok(id)
     }
-    fn append_text(&mut self, parent: Option<usize>, value: String) -> Result<()> {
+    fn append_text(&mut self, parent: Option<usize>, value: &str) -> Result<()> {
         if let Some(id) = self.sequence(parent)?.last().copied() {
-            if let NodeKind::Text(old) = &mut self.node_mut(id)?.kind { old.push_str(&value); return Ok(()); }
+            if let NodeKind::Text(old) = &mut self.node_mut(id)?.kind { old.push_str(value); return Ok(()); }
         }
-        self.add(parent, NodeKind::Text(value))?;
+        self.add(parent, NodeKind::Text(value.into()))?;
         Ok(())
     }
     pub(crate) fn drop_subtree(&mut self, id: usize) {
@@ -610,7 +606,7 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize, context: Option
         }
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => {
-                if stack.len() >= max_depth { return Err(invalid("XML exceeds the depth limit of 256")); }
+                if stack.len() >= max_depth { return Err(invalid(format!("XML exceeds the depth limit of {max_depth}"))); }
                 let inherited = match parent { Some(id) => &doc.element(id)?.namespaces, None => &context };
                 let element = Element::parse(start, inherited)?;
                 if !Arc::ptr_eq(inherited, &element.namespaces) { context_bytes += context_size(&element.namespaces); }
@@ -621,14 +617,15 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize, context: Option
             Event::End(_) => { stack.pop(); }
             Event::Text(text) => {
                 if text.as_ref().contains("]]>") { return Err(invalid("Literal ']]>' in XML text")); }
-                doc.append_text(parent, text.xml10_content().into_owned())?;
+                doc.append_text(parent, &text.xml10_content())?;
             }
-            Event::CData(text) => doc.append_text(parent, text.xml10_content().into_owned())?,
+            Event::CData(text) => doc.append_text(parent, &text.xml10_content())?,
             Event::GeneralRef(reference) => {
-                let value = if let Some(c) = reference.resolve_char_ref().map_err(invalid)? { c.to_string() } else {
-                    quick_xml::escape::resolve_predefined_entity(reference.as_ref()).ok_or_else(|| invalid("DTD and custom entities are disabled"))?.into()
+                let mut buf = [0u8; 4];
+                let value = match reference.resolve_char_ref().map_err(invalid)? {
+                    Some(c) if xml_char(c) => c.encode_utf8(&mut buf), Some(_) => return Err(invalid("Illegal XML character")),
+                    None => quick_xml::escape::resolve_predefined_entity(reference.as_ref()).ok_or_else(|| invalid("DTD and custom entities are disabled"))?
                 };
-                check_value(&value)?;
                 doc.append_text(parent, value)?;
             }
             Event::Comment(text) => {

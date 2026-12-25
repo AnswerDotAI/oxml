@@ -232,6 +232,16 @@ fn read_names(data: &[u8], archive: &mut ZipArchive<Cursor<Arc<[u8]>>>) -> Resul
     Ok(names)
 }
 
+fn read_entry(entry: &mut zip::read::ZipFile<'_, Cursor<Arc<[u8]>>>, uri: &str, out: &mut impl Write) -> Result<()> {
+    let expected = entry.size();
+    if is_metadata(uri) && expected > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
+    if expected > MAX_PART { return Err(invalid("ZIP payload size does not match the bounded index")); }
+    if io::copy(&mut (&mut *entry).take(expected + 1), out).map_err(zip_error)? != expected {
+        return Err(invalid("ZIP payload size does not match the bounded index"));
+    }
+    Ok(())
+}
+
 impl PackageData {
     pub fn open(data: &[u8]) -> Result<Self> {
         let count = zip_entry_count(data)?;
@@ -272,11 +282,8 @@ impl PackageData {
         if let Some(Some(data)) = self.changes.get(&name) { return Ok(data.clone()); }
         let mut archive = self.archive.clone();
         let mut entry = archive.by_name(&name[1..]).map_err(zip_error)?;
-        let expected = entry.size();
-        if is_metadata(&name) && expected > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
         let mut data = Vec::new();
-        (&mut entry).take(expected + 1).read_to_end(&mut data).map_err(zip_error)?;
-        if data.len() as u64 != expected || data.len() as u64 > MAX_PART { return Err(invalid("ZIP payload size does not match the bounded index")); }
+        read_entry(&mut entry, &name, &mut data)?;
         Ok(data)
     }
 
@@ -291,11 +298,7 @@ impl PackageData {
                 Ok(name) => format!("/{name}"), Err(e) => { errors.push((format!("ZIP entry {index}"), e.to_string())); continue; }
             };
             if self.changes.contains_key(&uri) || self.loaded.contains_key(&uri) { continue; }
-            let expected = entry.size();
-            match io::copy(&mut (&mut entry).take(expected + 1), &mut io::sink()) {
-                Ok(size) if size == expected => (), Ok(_) => errors.push((uri, "ZIP payload size does not match its index".into())),
-                Err(e) => errors.push((uri, e.to_string()))
-            }
+            if let Err(e) = read_entry(&mut entry, &uri, &mut io::sink()) { errors.push((uri, e.to_string())); }
         }
         errors
     }
@@ -396,40 +399,35 @@ impl PackageData {
             total += size;
             count += 1;
         }
-        for (name, change) in &self.changes {
-            if archive.index_for_name(&name[1..]).is_none() {
-                if let Some(data) = change {
-                    total += data.len() as u64;
-                    count += 1;
-                }
-            }
-        }
+        let added: Vec<_> = self.changes.iter()
+            .filter_map(|(name, change)| change.as_deref().filter(|_| archive.index_for_name(&name[1..]).is_none()).map(|data| (name.as_str(), data)))
+            .collect();
+        total += added.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+        count += added.len();
         if count > MAX_ENTRIES || total > MAX_TOTAL { return Err(invalid("Saved package exceeds the 10,000 entry or 1 GiB uncompressed limit")); }
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.set_raw_comment(archive.comment().into()).map_err(zip_error)?;
-        let mut written = HashSet::new();
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i).map_err(zip_error)?;
             let name = format!("/{}", entry.name().map_err(zip_error)?);
-            if let Some(change) = self.changes.get(&name) {
-                if let Some(data) = change {
-                    let options = entry.options();
-                    writer.start_file(&name[1..], options).map_err(zip_error)?;
+            match self.changes.get(&name) {
+                Some(Some(data)) => {
+                    writer.start_file(&name[1..], entry.options()).map_err(zip_error)?;
                     writer.write_all(data).map_err(zip_error)?;
                 }
-            } else {
-                // raw_copy_file trusts the CRC. Verify decompression before accepting it.
-                if !entry.is_dir() { self.data(&name)?; }
-                writer.raw_copy_file(entry).map_err(zip_error)?;
+                Some(None) => {}
+                None if !entry.is_dir() && !self.loaded.contains_key(&name) => {
+                    drop(entry);
+                    // raw_copy_file trusts the CRC. Verify decompression before accepting it.
+                    read_entry(&mut archive.by_index(i).map_err(zip_error)?, &name, &mut io::sink())?;
+                    writer.raw_copy_file(archive.by_index_raw(i).map_err(zip_error)?).map_err(zip_error)?;
+                }
+                None => writer.raw_copy_file(entry).map_err(zip_error)?,
             }
-            written.insert(name);
         }
-        for (name, change) in &self.changes {
-            if written.contains(name) { continue; }
-            if let Some(data) = change {
-                writer.start_file(&name[1..], SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)).map_err(zip_error)?;
-                writer.write_all(data).map_err(zip_error)?;
-            }
+        for (name, data) in added {
+            writer.start_file(&name[1..], SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)).map_err(zip_error)?;
+            writer.write_all(data).map_err(zip_error)?;
         }
         let result = writer.finish().map_err(zip_error)?.into_inner();
         if result.len() > MAX_ARCHIVE { return Err(invalid("Saved archive exceeds the 512 MiB limit")); }

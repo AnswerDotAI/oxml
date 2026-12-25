@@ -28,14 +28,17 @@ def test_sdk_content_error_is_in_selected_branch(target, child):
 # Invalid attributes identify the selected branch without relying on unimplemented drawing content models.
 @pytest.mark.parametrize('target, requires, second, selected', [
     ('Office2007', 'w14', 'w', 1), ('Office2010', 'w14', 'w', 0), ('Microsoft365', 'w14 x', 'w', 1),
-    ('Microsoft365', 'x', 'w', 1), ('Microsoft365', 'alias', 'w', 0), ('Office2007', 'w14', 'w14', 2)])
+    ('Microsoft365', 'x', 'w', 1), ('Microsoft365', 'alias', 'w', 0), ('Office2007', 'w14', 'w14', 2),
+    ('Office2007', '', 'w14', 2)])
 def test_first_choice_requires_every_namespace(target, requires, second, selected):
     tree = paragraph(f'<mc:AlternateContent><mc:Choice xmlns:alias="{W14}" Requires="{requires}">'
                      f'<w:r w:rsidR="first"/></mc:Choice><mc:Choice Requires="{second}"><w:r w:rsidR="second"/></mc:Choice>'
                      '<mc:Fallback><w:r w:rsidR="fallback"/></mc:Fallback></mc:AlternateContent>')
     runs = list(tree.elements(w.Run))
     errors = tree.validate(target)['issues']
-    assert errors and {e['node'] for e in errors} == {runs[selected].node_id}
+    schema = [e for e in errors if e['category'] == 'schema']
+    assert schema and {e['node'] for e in schema} == {runs[selected].node_id}
+    assert any(e['category'] == 'markup-compatibility' for e in errors) == (not requires.strip())
 
 
 # McValidationTest.cs: AcbSyntaxValidationTest (well-formed XML, invalid MC grammar).
@@ -45,6 +48,8 @@ def test_first_choice_requires_every_namespace(target, requires, second, selecte
     ('<mc:Fallback/><mc:Choice Requires="x"/>', 'AlternateContent'),
     ('<mc:Choice Requires="x"/><mc:AlternateContent/>', 'AlternateContent'),
     ('<mc:Choice Requires="undefined x"/>', 'Choice'),
+    ('<mc:Choice Requires=""/>', 'Choice'),
+    ('<mc:Choice Requires="  "/>', 'Choice'),
     ('<mc:Choice/>', 'Choice'),
     ('<mc:Choice Requires="x" xml:lang="en-us"/>', 'Choice')])
 def test_invalid_alternate_content(content, location):
