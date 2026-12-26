@@ -13,7 +13,10 @@ fn part(name: Option<&str>) -> &'static Value { &schema()["parts"][name.unwrap_o
 type PartRules = BTreeMap<&'static str, (&'static Value, &'static Value)>;
 type RootName = (&'static str, &'static str);
 #[derive(Default)]
-struct PartIndex { roots: HashMap<&'static str, Option<RootName>>, rules: HashMap<&'static str, PartRules>, empty: PartRules }
+struct PartIndex {
+    roots: HashMap<&'static str, Option<RootName>>, rules: HashMap<&'static str, PartRules>,
+    by_types: HashMap<(&'static str, &'static str), Option<&'static str>>, empty: PartRules
+}
 fn part_index() -> &'static PartIndex {
     static INDEX: OnceLock<PartIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
@@ -28,6 +31,7 @@ fn part_index() -> &'static PartIndex {
             let root = if let Some(root) = info["Root"].as_str() { Some((expanded(root).0, local)) }
             else { roots.get(local).filter(|names| names.len() == 1).and_then(|names| names.iter().next().copied()) };
             index.roots.insert(name, root);
+            index.by_types.entry((s(&info["RelationshipType"]), s(&info["ContentType"]))).and_modify(|slot| *slot = None).or_insert(Some(name));
             index.rules.insert(name, arr(&info["Children"]).iter().filter_map(|rule| {
                 let info = part(rule["Name"].as_str());
                 info["RelationshipType"].as_str().map(|kind| (kind, (rule, info)))
@@ -77,12 +81,7 @@ impl RelatedPart {
 struct Entry { uri: String, name: Option<&'static str>, relationships: Vec<RelatedPart>, unreadable: Option<String> }
 
 /// The declared part a relationship points to when its rules don't say: the only one with this relationship and content type.
-fn guess_part(kind: &str, content_type: &str) -> Option<&'static str> {
-    let mut candidates =
-        schema()["parts"].as_object().unwrap().iter().filter(|(_, info)| s(&info["RelationshipType"]) == kind && s(&info["ContentType"]) == content_type);
-    let candidate = candidates.next();
-    if candidates.next().is_some() { None } else { candidate.map(|(name, _)| name.as_str()) }
-}
+fn guess_part(kind: &str, content_type: &str) -> Option<&'static str> { part_index().by_types.get(&(kind, content_type)).copied().flatten() }
 fn related_parts(package: &mut PackageData) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
@@ -105,7 +104,7 @@ fn related_parts(package: &mut PackageData) -> Result<Vec<Entry>> {
                 match package.relationship_target(&entry.uri, &relationship.target) {
                     Ok(target) => {
                         if target == package.main_part() { name = Some("MainDocumentPart"); }
-                        if name.is_none() { name = guess_part(&relationship.kind, &package.content_type(&target)?); }
+                        if name.is_none() { if let Ok(content_type) = package.content_type(&target) { name = guess_part(&relationship.kind, &content_type); } }
                         pending.push_back((target.clone(), name));
                         uri = Some(target);
                     }
@@ -126,8 +125,8 @@ fn story_container(name: Option<&str>) -> Option<Option<&'static str>> {
     }
 }
 
-pub fn story_nodes(package: &mut PackageData) -> Result<Vec<(String, usize)>> {
-    let mut stories = Vec::new();
+fn story_entries(package: &mut PackageData) -> Result<Vec<(String, Option<&'static str>, Xml)>> {
+    let mut parts = Vec::new();
     for entry in related_parts(package)? {
         if entry.unreadable.is_some() { return Err(invalid(format!("Cannot read relationships from {}", entry.uri))); }
         if let Some(rel) = entry.relationships.iter().find(|r| story_container(r.name).is_some() && r.uri.is_none()) {
@@ -135,9 +134,18 @@ pub fn story_nodes(package: &mut PackageData) -> Result<Vec<(String, usize)>> {
         }
         let Some(container) = story_container(entry.name) else { continue; };
         let xml = package.load_xml(&entry.uri)?;
+        parts.push((entry.uri, container, xml));
+    }
+    Ok(parts)
+}
+
+pub(crate) fn story_parts(package: &mut PackageData) -> Result<Vec<Xml>> { Ok(story_entries(package)?.into_iter().map(|(_, _, xml)| xml).collect()) }
+
+pub fn story_nodes(package: &mut PackageData) -> Result<Vec<(String, usize)>> {
+    let mut stories = Vec::new();
+    for (uri, container, xml) in story_entries(package)? {
         let doc = xml.read()?;
-        if let Some(local) = container { stories.extend(children(&doc, doc.root, local)?.map(|id| (entry.uri.clone(), id))); }
-        else { stories.push((entry.uri, doc.root)); }
+        if let Some(local) = container { stories.extend(children(&doc, doc.root, local)?.map(|id| (uri.clone(), id))); } else { stories.push((uri, doc.root)); }
     }
     Ok(stories)
 }
@@ -176,17 +184,24 @@ impl Validation<'_> {
         let rules = rules(entry.name);
         for rel in &entry.relationships {
             let (kind, Some(uri)) = (rel.relationship.kind.as_str(), &rel.uri) else { continue };
-            let Some((rule, info)) = rules.get(kind) else {
+            let actual = package.content_type(uri);
+            let rule_info = rules.get(kind);
+            if rule_info.is_none() {
                 let known =
                     schema()["parts"].as_object().unwrap().values().any(|i| s(&i["RelationshipType"]) == kind && available(s(&i["Version"]), self.target));
                 if let Some(name) = entry.name.filter(|_| known) {
                     self.issue(entry, "part-not-allowed", format!("a permitted {name} relationship"), rel.value());
                 }
-                continue;
+            }
+            let expected = rule_info.and_then(|(_, info)| info["ContentType"].as_str());
+            let bad = match actual {
+                Ok(actual) => rule_info.is_some_and(|(rule, info)| {
+                    available(s(&info["Version"]), self.target) && rule["HasFixedContent"] == true && expected != Some(actual.as_str())
+                }).then(|| json!({"part_uri":uri,"content_type":actual})),
+                Err(error) => Some(json!({"part_uri":uri,"error":error.to_string()})),
             };
-            let actual = package.content_type(uri)?;
-            if available(s(&info["Version"]), self.target) && rule["HasFixedContent"] == true && info["ContentType"] != actual {
-                self.issue(entry, "part-content-type", info["ContentType"].clone(), json!({"part_uri":uri,"content_type":actual}));
+            if let Some(actual) = bad {
+                self.issue(entry, "part-content-type", expected.unwrap_or("a declared content type"), actual);
                 self.invalid_parts.insert(uri.clone());
             }
         }

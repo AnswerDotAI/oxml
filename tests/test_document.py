@@ -229,4 +229,9 @@ def test_images_are_sniffed_sized_and_numbered():
     reopened = Document.from_bytes(doc.bytes())
     again = fromstring(reopened.main.add_image(png(1, 1))._tree.bytes())
     assert again.find('.//wp:docPr', namespace_uris).get('id') == '4' and not reopened.validate()['issues']
-    with pytest.raises(ValueError, match='content_type'): doc.main.add_image(b'not an image')
+    jfif = b'\xff\xff\xe0' + struct.pack('>H5sBBBHHBB', 16, b'JFIF\x00', 1, 1, 1, 192, 192, 0, 0)
+    sof0 = b'\xff\xff\xc0' + struct.pack('>HBHHB', 8, 8, 2, 4, 1)
+    jpg_extent = fromstring(doc.main.add_image(b'\xff\xd8' + jfif + sof0 + b'\xff\xd9')._tree.bytes()).find('.//wp:extent', namespace_uris)
+    assert (int(jpg_extent.get('cx')), int(jpg_extent.get('cy'))) == (19050, 9525)
+    for bad in (b'not an image', b'\xff\xd8\xff\xe0\x00\x01', b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dXXXX' + b'\x00' * 17):
+        with pytest.raises(ValueError, match='content_type'): doc.main.add_image(bad)

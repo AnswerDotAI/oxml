@@ -95,3 +95,5 @@ def test_element_text_pattern():
         errors = [i for i in tree.validate(target='Office2007')['issues'] if i['category'] == 'schema']
         assert bool(errors) != valid, (value, errors)
         if errors: assert all(i['node'] == tree.root.node_id for i in errors)
+    report = Tree(E('p14').ripple(dir='center').bytes()).validate(target='Office2010')
+    assert not report['issues'] and 'enum-facet-version:DocumentFormat.OpenXml.Office2010.PowerPoint.TransitionCenterDirectionTypeValues' in report['coverage']['gaps']

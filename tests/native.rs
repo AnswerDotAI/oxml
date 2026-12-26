@@ -18,7 +18,7 @@ fn native_edit_review_save_and_invalidate_share_one_document() -> Result<()> {
         doc.set_text(text, "old clause")
     })?;
     let story = Story::new_native(xml.clone(), body, View::Current)?;
-    let selection = story.range_native(0, 3)?;
+    let selection = story.range(0, 3)?;
     xml.edit(|doc| {
         let mut metadata = revisions::Metadata::new(doc, "Jeremy", Some("2026-09-13T12:00:00Z"))?;
         revisions::tracked_replace(doc, body, body, selection.start, selection.end, "new", &mut metadata)

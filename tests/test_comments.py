@@ -162,6 +162,7 @@ def test_delete_modern_thread_removes_only_its_records_and_anchors():
     assert [c.id for c in Document.from_bytes(doc.bytes()).comments] == [1]
     main = ET.fromstring(doc.main.read_bytes())
     assert all(e.get(W+'id') == '1' for local in ('commentRangeStart', 'commentRangeEnd', 'commentReference') for e in main.iter(W+local))
+    assert len([r for r in main.iter(W+'r') if r.find(W+'rPr/'+W+'rStyle') is not None and r.find(W+'rPr/'+W+'rStyle').get(W+'val') == 'CommentReference']) == 1
     changed = {'word/document.xml', 'word/comments.xml', 'word/commentsExtended.xml', 'word/commentsIds.xml', 'word/commentsExtensible.xml'}
     final = parts(doc)
     assert {n: b for n, b in before.items() if n not in changed} == {n: b for n, b in final.items() if n not in changed}

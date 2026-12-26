@@ -362,6 +362,11 @@ pub(crate) fn boolean(kind: &str, value: &str) -> Option<bool> {
     }
 }
 
+fn check_enum(definition: &Value, value: &str, gaps: &mut BTreeSet<String>) -> bool {
+    if arr(&definition["Facets"]).iter().any(|f| f.get("Version").is_some()) { gaps.insert(format!("enum-facet-version:{}", s(&definition["full_name"]))); }
+    has_facet(definition, value)
+}
+
 fn lexical(kind: &str, value: &str, gaps: &mut BTreeSet<String>) -> bool {
     let number = value.trim_matches(xml::space);
     match kind {
@@ -388,26 +393,19 @@ fn lexical(kind: &str, value: &str, gaps: &mut BTreeSet<String>) -> bool {
         }
         _ if kind.starts_with("EnumValue<") => {
             let name = kind.trim_start_matches("EnumValue<").trim_end_matches('>');
-            let definition = schema_index().enums.get(name);
-            match definition {
-                Some(e) => {
-                    if arr(&e["Facets"]).iter().any(|f| f.get("Version").is_some()) { gaps.insert(format!("enum-facet-version:{name}")); }
-                    has_facet(e, value)
-                }
-                None => { gaps.insert(format!("enum-source:{name}")); true }
-            }
+            match schema_index().enums.get(name) { Some(e) => check_enum(e, value, gaps), None => { gaps.insert(format!("enum-source:{name}")); true } }
         }
         _ => { gaps.insert(format!("lexical:{kind}")); true }
     }
 }
 
-fn validator(v: &Value, value: &str, kind: &str, gaps: &mut BTreeSet<String>) -> bool {
+fn validator(v: &Value, value: &str, kind: &str, lexical_ok: bool, gaps: &mut BTreeSet<String>) -> bool {
     let name = s(&v["Name"]);
     let override_type = s(&v["Type"]);
     let kind = if override_type.is_empty() { kind }
     else if let Some(kind) = schema()["simple_types"][override_type].as_str() { kind } else {
         let definition = &schema()["enums"][override_type];
-        if name == "EnumValidator" && !definition.is_null() { return has_facet(definition, value); }
+        if name == "EnumValidator" && !definition.is_null() { return check_enum(definition, value, gaps); }
         gaps.insert(format!("validator-type:{override_type}"));
         return true;
     };
@@ -415,7 +413,8 @@ fn validator(v: &Value, value: &str, kind: &str, gaps: &mut BTreeSet<String>) ->
         if !arr(&v["Arguments"]).is_empty() { gaps.insert(format!("list-facets:{name}")); }
         return lexical(&format!("ListValue<{kind}>"), value, gaps);
     }
-    if !lexical(kind, value, gaps) { return false; }
+    if override_type.is_empty() { if !lexical_ok { return false; } }
+    else if !lexical(kind, value, gaps) { return false; }
     let numeric = matches!(
         kind, "ByteValue" | "SByteValue" | "Int16Value" | "UInt16Value" | "Int32Value" | "UInt32Value" | "Int64Value" | "UInt64Value" | "IntegerValue"
             | "DoubleValue" | "SingleValue"
@@ -428,6 +427,11 @@ fn validator(v: &Value, value: &str, kind: &str, gaps: &mut BTreeSet<String>) ->
         _ => { gaps.insert(format!("validator:{name}")); return true; }
     }
     let number = value.trim_matches(xml::space);
+    let length = || {
+        (if kind == "HexBinaryValue" { value.len() / 2 }
+        else if kind == "Base64BinaryValue" { base64(value).map_or(0, |b| b.len()) }
+        else { value.encode_utf16().count() }) as i128
+    };
     arr(&v["Arguments"]).iter().all(|a| {
         let key = s(&a["Name"]);
         let val = s(&a["Value"]);
@@ -435,16 +439,12 @@ fn validator(v: &Value, value: &str, kind: &str, gaps: &mut BTreeSet<String>) ->
         let bound = val.parse::<i128>().ok();
         // The schema's bounds are all far below 2^53, so f64 holds them exactly.
         let compare = |b: i128, holds: fn(Ordering) -> bool| float(number, kind == "SingleValue").and_then(|n| n.partial_cmp(&(b as f64))).is_some_and(holds);
-        let length = if kind == "HexBinaryValue" { value.len() / 2 }
-        else if kind == "Base64BinaryValue" { base64(value).map_or(0, |b| b.len()) }
-        else { value.encode_utf16().count() } as i128;
         match (key, bound) {
             ("MinInclusive", Some(b)) => compare(b, Ordering::is_ge), ("MaxInclusive", Some(b)) => compare(b, Ordering::is_le),
             ("MinExclusive", Some(b)) => compare(b, Ordering::is_gt), ("MaxExclusive", Some(b)) => compare(b, Ordering::is_lt),
-            ("IsPositive", _) => compare(0, Ordering::is_gt), ("IsNonNegative", _) => compare(0, Ordering::is_ge), ("MinLength", Some(b)) => length >= b,
-            ("MaxLength", Some(b)) => length <= b, ("Length", Some(b)) => length == b, ("Pattern", _) => pattern(val, value, gaps),
-            ("IsId", _) => xml::check_local(value).is_ok(), ("IsNcName", _) => xml::check_local(value).is_ok() && length <= 255,
-            ("IsQName", _) => value.split(':').count() <= 2 && value.split(':').all(|n| xml::check_local(n).is_ok()),
+            ("IsPositive", _) => compare(0, Ordering::is_gt), ("IsNonNegative", _) => compare(0, Ordering::is_ge), ("MinLength", Some(b)) => length() >= b,
+            ("MaxLength", Some(b)) => length() <= b, ("Length", Some(b)) => length() == b, ("Pattern", _) => pattern(val, value, gaps),
+            ("IsId", _) => xml::is_local(value), ("IsNcName", _) => xml::is_local(value) && length() <= 255, ("IsQName", _) => xml::is_qname(value),
             ("IsToken", _) => !value.starts_with(' ') && !value.ends_with(' ') && !value.contains("  ") && !value.contains(['\t', '\n', '\r']),
             _ => { gaps.insert(format!("facet:{name}.{key}")); true }
         }
@@ -458,11 +458,12 @@ fn applicable(v: &Value, target: &str) -> bool {
 
 fn check_value(kind: &str, validators: &[Value], value: &str, target: &str, gaps: &mut BTreeSet<String>) -> Vec<String> {
     let mut errors = Vec::new();
-    if !lexical(kind, value, gaps) { errors.push("lexical".into()); }
+    let lexical_ok = lexical(kind, value, gaps);
+    if !lexical_ok { errors.push("lexical".into()); }
     let mut unions: HashMap<i64, Vec<(bool, BTreeSet<String>)>> = HashMap::new();
     for v in validators.iter().filter(|v| applicable(v, target)) {
         let mut local = BTreeSet::new();
-        let valid = validator(v, value, kind, &mut local);
+        let valid = validator(v, value, kind, lexical_ok, &mut local);
         if let Some(id) = v["UnionId"].as_i64() { unions.entry(id).or_default().push((valid, local)); } else {
             gaps.extend(local);
             if !valid { errors.push(format!("facet:{}", s(&v["Name"]))); }
@@ -660,7 +661,9 @@ fn process_content(doc: &Document, id: usize) -> bool {
     ancestors(doc, id).filter_map(Node::element).any(|a| {
         a.attribute(MC, "ProcessContent").is_some_and(|v| {
             v.split_whitespace().any(|q| {
-                q.split_once(':').is_some_and(|(prefix, local)| a.namespace(prefix) == Some(name.uri.as_str()) && (local == "*" || local == name.local))
+                q.split_once(':').is_some_and(|(prefix, local)| {
+                    !prefix.is_empty() && a.namespace(prefix) == Some(name.uri.as_str()) && (local == "*" || local == name.local)
+                })
             })
         })
     })
@@ -681,23 +684,26 @@ fn requires_prefixes(e: &Element, mut ok: impl FnMut(&str) -> bool) -> bool {
 fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
     let e = doc.element(id).unwrap();
     if e.name.uri != MC && !e.attributes.iter().any(|a| a.name.uri == MC) { return; }
-    let defined = |prefix: &str| e.namespace(prefix).filter(|uri| !uri.is_empty());
+    let defined = |prefix: &str| e.namespace(prefix).filter(|uri| !prefix.is_empty() && !uri.is_empty());
     for name in ["Ignorable", "MustUnderstand"] {
         if let Some(value) = e.attribute(MC, name).filter(|v| v.split_whitespace().any(|prefix| defined(prefix).is_none())) {
             mc_issue(issues, id, &format!("mc-{name}"), "declared namespace prefixes", value);
         }
     }
     let local_ignorable: Vec<_> = e.attribute(MC, "Ignorable").unwrap_or("").split_whitespace().filter_map(defined).collect();
+    let directive = |name| e.attribute(MC, name).filter(|v| !v.trim().is_empty());
     for name in ["PreserveElements", "PreserveAttributes", "ProcessContent"] {
-        if let Some(value) = e.attribute(MC, name).filter(|v| !v.is_empty()) {
+        if let Some(value) = directive(name) {
             let valid = !local_ignorable.is_empty() && value.split_whitespace().all(|q| {
-                q.split_once(':').is_some_and(|(prefix, local)| !local.contains(':') && defined(prefix).is_some_and(|uri| local_ignorable.contains(&uri)))
+                q.split_once(':').is_some_and(|(prefix, local)| {
+                    (local == "*" || xml::is_local(local)) && defined(prefix).is_some_and(|uri| local_ignorable.contains(&uri))
+                })
             });
             if !valid { mc_issue(issues, id, &format!("mc-{name}"), "QNames in this element's Ignorable namespaces", value); }
         }
     }
     let wrapper = e.name.uri == MC && ["AlternateContent", "Choice", "Fallback"].contains(&e.name.local.as_str());
-    let has_process_content = e.attribute(MC, "ProcessContent").is_some_and(|v| !v.is_empty());
+    let has_process_content = directive("ProcessContent").is_some();
     for a in &e.attributes {
         if a.name.uri == XML_NS && ["lang", "space"].contains(&a.name.local.as_str()) && (wrapper || has_process_content) {
             mc_issue(issues, id, "mc-xml-attribute", "no xml:lang/xml:space on MC or ProcessContent host", a.name.local.as_str());
@@ -750,8 +756,10 @@ fn effective(doc: &Document, id: usize, target: &str, mut report: Option<&mut Re
             if let Some(branch) = selected { result.extend(effective(doc, branch, target, report.as_deref_mut())); }
         } else if ignorable(doc, child, &e.name.uri)
             && !schema_index().element_versions.get(&e.name.expanded()).is_some_and(|version| Some(*version) <= rank(target)) {
-                if process_content(doc, child) { result.extend(effective(doc, child, target, report.as_deref_mut())); }
-                else if let Some(r) = &mut report { r.skipped.push(json!({"reason":"ignorable-unknown","node":child})); }
+                if process_content(doc, child) {
+                    if let Some(r) = &mut report { mc_validate(doc, child, &mut r.issues); }
+                    result.extend(effective(doc, child, target, report.as_deref_mut()));
+                } else if let Some(r) = &mut report { r.skipped.push(json!({"reason":"ignorable-unknown","node":child})); }
             } else { result.push(child); }
     }
     result

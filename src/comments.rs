@@ -1,6 +1,6 @@
 //! Comment bodies, anchors and modern reply metadata over the same native package.
 use crate::{
-    definitions::children, error::{invalid, unsupported, Error, Result}, package::{Package, PackageData}, package_schema::{declared, story_nodes},
+    definitions::children, error::{invalid, unsupported, Error, Result}, package::{Package, PackageData}, package_schema::{declared, story_parts},
     revisions::timestamp, schema::namespace as ns, text::{self, Range, Story, View, W, W14}, xml::{Document, Element, NodeKind, Xml}
 };
 use pyo3::prelude::*;
@@ -72,9 +72,9 @@ impl Roots {
         for (root, name) in roots.0.iter_mut().zip(PARTS) { *root = declared(package, name, false)?.map(|(_, xml)| xml); }
         Ok(roots)
     }
-    fn values(&self, uris: &[&str], locals: &[&str]) -> Result<Vec<String>> {
+    fn values(parts: &[Option<Xml>], uris: &[&str], locals: &[&str]) -> Result<Vec<String>> {
         let mut values = Vec::new();
-        for xml in self.0.iter().flatten() {
+        for xml in parts.iter().flatten() {
             let doc = xml.read()?;
             for id in doc.element_ids() {
                 for a in &doc.element(id)?.attributes {
@@ -84,7 +84,7 @@ impl Roots {
         }
         Ok(values)
     }
-    fn para_ids(&self) -> Result<Vec<String>> { self.values(&[W14, ns("w15"), ns("w16cid")], &["paraId", "paraIdParent"]) }
+    fn para_ids(&self) -> Result<Vec<String>> { Self::values(&self.0, &[W14, ns("w15"), ns("w16cid")], &["paraId", "paraIdParent"]) }
     /// The one record in a modern part whose `key` attribute is `value`.
     fn record(&self, index: usize, prefix: &str, key: &str, value: &str) -> Result<Option<usize>> {
         let Some(xml) = self.0[index].as_ref().filter(|_| !value.is_empty()) else { return Ok(None) };
@@ -152,11 +152,12 @@ impl Comments {
         let mut ids = self.items()?.iter().map(Comment::id).collect::<Result<HashSet<_>>>()?;
         self.package.main_xml()?.read().map(|doc| ids.extend(doc.element_ids().into_iter().filter_map(|id| anchored(&doc, id))))?;
         let ident = (0..).find(|id| !ids.contains(id)).unwrap().to_string();
-        let mut used = roots.para_ids()?;
-        let parent = parent.map(|comment| comment.linkage(&roots, &mut used).map(|link| (comment, link))).transpose()?;
-        if let Some((_, link)) = parent.as_ref().filter(|(_, link)| !link.assigned) { roots.records(&link.para_id)?; }
-        let modern = parent.is_some() || roots.0[EXTENDED..].iter().any(Option::is_some);
-        let para_id = modern.then(|| next_id(&used)).transpose()?;
+        let (parent, para_id) = if parent.is_some() || roots.0[EXTENDED..].iter().any(Option::is_some) {
+            let mut used = roots.para_ids()?;
+            let parent = parent.map(|comment| comment.linkage(&roots, &mut used).map(|link| (comment, link))).transpose()?;
+            if let Some((_, link)) = parent.as_ref().filter(|(_, link)| !link.assigned) { roots.records(&link.para_id)?; }
+            (parent, Some(next_id(&used)?))
+        } else { (None, None) };
         // Validate caller strings and linkages in detached native structures before changing parts.
         let body = comment_body(&[("id", &ident), ("author", author), ("initials", initials), ("date", &stamp)], text, para_id.as_deref())?;
         let mut records = vec![(COMMENTS, body)];
@@ -167,7 +168,7 @@ impl Comments {
                 records.push((EXTENDED, element("w15", "commentEx", &attributes)?));
             }
             if roots.0[IDS].is_some() {
-                let durable = next_id(&roots.values(&[ns("w16cid"), ns("w16cex")], &["durableId"])?)?;
+                let durable = next_id(&Roots::values(&roots.0[IDS..], &[ns("w16cid"), ns("w16cex")], &["durableId"])?)?;
                 records.push((IDS, element("w16cid", "commentId", &[("paraId", para_id), ("durableId", &durable)])?));
                 if roots.0[EXTENSIBLE].is_some() {
                     records.push((EXTENSIBLE, element("w16cex", "commentExtensible", &[("durableId", &durable), ("dateUtc", &stamp)])?));
@@ -275,8 +276,7 @@ impl Comment {
     pub fn range(&self) -> Result<Range> {
         let (xml, start, end) = self.comments.anchors(self.id()?)?;
         let root = xml.root()?;
-        let story = Story::new_native(xml, root, View::Current)?;
-        story.range_native(story.position_native(start)?, story.position_native(end)?)
+        Story::new_native(xml, root, View::Current)?.marker_range(start, end)
     }
     #[getter]
     pub fn parent(&self) -> Result<Option<Comment>> {
@@ -321,9 +321,12 @@ impl Comment {
         let mut selected = vec![self.clone()];
         let mut deleted = HashSet::new();
         let mut records = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        while let Some(comment) = selected.get(deleted.len()).cloned() {
+        let mut cursor = 0;
+        while let Some(comment) = selected.get(cursor).cloned() {
+            cursor += 1;
             if !deleted.insert(comment.id()?) { return Err(invalid("Cyclic or duplicate comment reply linkage")); }
             let key = comment.key()?;
+            self.comments.by_key(&key)?;
             for child in roots.replies(&key)? { selected.push(self.comments.by_key(&child)?.ok_or_else(|| invalid("Reply metadata has no comment body"))?); }
             records[COMMENTS].push(comment.element);
             for (records, record) in records.iter_mut().zip(roots.records(&key)?) { records.extend(record); }
@@ -332,11 +335,10 @@ impl Comment {
         let main = self.comments.package.main_xml()?;
         {
             let mut package = self.comments.package.lock()?;
-            for (uri, element) in story_nodes(&mut package)? {
-                let xml = package.load_xml(&uri)?;
+            for xml in story_parts(&mut package)? {
                 if xml.same_state(&main) { continue; }
                 let doc = xml.read()?;
-                if doc.descendants(element)?.any(|id| selected_anchor(&doc, id)) {
+                if doc.descendants(doc.root)?.any(|id| selected_anchor(&doc, id)) {
                     return Err(unsupported("Comment anchors outside the main part are unsupported"));
                 }
             }
@@ -344,8 +346,9 @@ impl Comment {
         main.edit(|doc| {
             for id in doc.element_ids().into_iter().filter(|&id| selected_anchor(doc, id)).collect::<Vec<_>>() {
                 let run = doc.node(id)?.parent.filter(|&p| text::name(doc, p) == Some("r"));
-                doc.remove(id)?;
-                if let Some(run) = run { if doc.node(run)?.children.is_empty() && doc.element(run)?.attributes.is_empty() { doc.remove(run)?; } }
+                if let Some(run) = run.filter(|&r| !doc.node(r).unwrap().children.iter().any(|&c| c != id && text::name(doc, c) != Some("rPr"))) {
+                    doc.remove(run)?;
+                } else { doc.remove(id)?; }
             }
             Ok(())
         })?;

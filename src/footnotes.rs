@@ -1,10 +1,9 @@
 //! Footnote bodies in the footnotes part and their reference marks in stories.
 use crate::{
     definitions::{self, children, ensure, set_word_attribute, word_attribute}, error::{invalid, Error, Result}, package::Package,
-    package_schema::{declared, story_nodes}, text::{self, Range, Story, View, W}, xml::{self, Document, Xml}
+    package_schema::{declared, story_parts}, text::{self, Range, Story, View, W}, xml::{self, Document, Xml}
 };
 use pyo3::prelude::*;
-use std::collections::HashSet;
 
 const PART: &str = "FootnotesPart";
 fn parse(markup: String) -> Result<Document> { xml::parse_bytes(markup.as_bytes()) }
@@ -50,17 +49,18 @@ impl Footnotes {
         }
         Ok(())
     }
-    /// The footnotes part, created on demand and always holding Word's two separator notes.
+    /// The footnotes part; when `create`, adds it on demand with Word's two separator notes.
     fn part(&self, create: bool) -> Result<Option<Xml>> {
         let Some((_, xml)) = declared(&mut *self.package.lock()?, PART, create)? else { return Ok(None) };
-        for (kind, id) in [("separator", -1), ("continuationSeparator", 0)] {
-            let present = {
-                let doc = xml.read()?;
-                let mut notes = children(&doc, doc.root, "footnote")?;
-                notes.any(|n| word_attribute(&doc, n, "type") == Some(kind))
-            };
-            if present { continue; }
-            xml.attach_document(xml.root()?, &separator(kind, id)?, None)?;
+        if create {
+            for (kind, id) in [("separator", -1), ("continuationSeparator", 0)] {
+                let present = {
+                    let doc = xml.read()?;
+                    let mut notes = children(&doc, doc.root, "footnote")?;
+                    notes.any(|n| word_attribute(&doc, n, "type") == Some(kind))
+                };
+                if !present { xml.attach_document(xml.root()?, &separator(kind, id)?, None)?; }
+            }
         }
         Ok(Some(xml))
     }
@@ -73,7 +73,7 @@ impl Footnotes {
         let Some(xml) = self.part(false)? else { return Ok(Vec::new()) };
         let doc = xml.read()?;
         let notes = children(&doc, doc.root, "footnote")?.filter(|&n| matches!(word_attribute(&doc, n, "type"), None | Some("normal")));
-        let items = notes.map(|element| Footnote { footnotes: self.clone(), xml: xml.clone(), element }).collect();
+        let items = notes.map(|element_id| Footnote { footnotes: self.clone(), xml: xml.clone(), element_id }).collect();
         Ok(items)
     }
     pub fn get(&self, ident: i64) -> Result<Footnote> {
@@ -85,7 +85,7 @@ impl Footnotes {
         self.ensure_styles()?;
         let xml = self.part(true)?.unwrap();
         if !sources.first().is_some_and(|s| text::name(s, s.root) == Some("p")) { sources.insert(0, parse(format!(r#"<w:p xmlns:w="{W}"/>"#))?); }
-        let element = xml.edit(|doc| {
+        let element_id = xml.edit(|doc| {
             let id = children(doc, doc.root, "footnote")?.filter_map(|n| word_attribute(doc, n, "id")?.parse::<i64>().ok()).max().unwrap_or(0).max(0) + 1;
             let note = parse(format!(r#"<w:footnote xmlns:w="{W}" w:id="{id}"/>"#))?;
             let note = doc.attach_document(doc.root, &note, None)?;
@@ -95,7 +95,7 @@ impl Footnotes {
             }
             Ok(note)
         })?;
-        Ok(Footnote { footnotes: self.clone(), xml, element })
+        Ok(Footnote { footnotes: self.clone(), xml, element_id })
     }
     /// A new note whose reference mark follows `span`'s text.
     pub fn add(&self, span: &Range, blocks: Vec<Vec<u8>>) -> Result<Footnote> {
@@ -116,28 +116,25 @@ impl Footnotes {
 
 #[pyclass(name = "NativeFootnote", module = "oxml._core", from_py_object)]
 #[derive(Clone)]
-pub struct Footnote { footnotes: Footnotes, xml: Xml, element: usize }
+pub struct Footnote { footnotes: Footnotes, #[pyo3(get)] pub xml: Xml, #[pyo3(get)] pub element_id: usize }
 #[pymethods]
 impl Footnote {
     #[getter]
-    pub fn xml(&self) -> Xml { self.xml.clone() }
-    #[getter]
-    pub fn element_id(&self) -> usize { self.element }
-    #[getter]
-    pub fn id(&self) -> Result<i64> { self.xml.attribute(self.element, W, "id")?.unwrap_or_default().parse().map_err(|_| invalid("Invalid footnote ID")) }
+    pub fn id(&self) -> Result<i64> {
+        self.xml.attribute(self.element_id, W, "id")?.unwrap_or_default().parse().map_err(|_| invalid("Invalid footnote ID"))
+    }
     #[getter]
     pub fn text(&self) -> Result<String> {
-        Story::new_native(self.xml.clone(), self.element, View::Current)?.text_native().map(|text| text.trim_start().to_string())
+        Story::new_native(self.xml.clone(), self.element_id, View::Current)?.text_native().map(|text| text.trim_start().to_string())
     }
     /// A detached run carrying this note's reference mark.
     pub fn reference(&self) -> Result<Xml> { Ok(Xml::from_document(reference_run(self.id()?)?)) }
     /// Remove the note and every run referencing it; returns the number of references removed.
     pub fn delete(&self) -> Result<usize> {
         let ident = self.id()?.to_string();
-        let uris: HashSet<String> = story_nodes(&mut *self.footnotes.package.lock()?)?.into_iter().map(|(uri, _)| uri).collect();
+        let parts = story_parts(&mut *self.footnotes.package.lock()?)?;
         let mut removed = 0;
-        for uri in uris {
-            let xml = self.footnotes.package.lock()?.load_xml(&uri)?;
+        for xml in parts {
             removed += xml.edit(|doc| {
                 let references: Vec<usize> = doc.element_ids().into_iter()
                     .filter(|&n| text::name(doc, n) == Some("footnoteReference") && word_attribute(doc, n, "id") == Some(ident.as_str())).collect();
@@ -149,7 +146,7 @@ impl Footnote {
                 Ok(references.len())
             })?;
         }
-        self.xml.edit(|doc| doc.remove(self.element))?;
+        self.xml.edit(|doc| doc.remove(self.element_id))?;
         Ok(removed)
     }
 }

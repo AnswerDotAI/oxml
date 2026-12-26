@@ -187,6 +187,8 @@ def test_zip_names_roundtrip(name):
     source = rewrite(Package.new().bytes(), extra=[(name, b'')])
     package = Package(source)
     assert package.bytes() == source
+    if name.endswith('/'):
+        with pytest.raises(ValueError): package.add_part(f'/{name[:-1]}', 'application/octet-stream', b'x')
     package.add_part('/new.bin', 'application/octet-stream', b'new')
     result = package.bytes()
     assert entries(result)[name] == b''
@@ -228,18 +230,20 @@ def test_symlink_zip_entry_refused():
     with pytest.raises(ValueError, match='Symlink'): Package(rewrite(Package.new().bytes(), extra=[(info, b'target')]))
 
 
-def test_failed_save_does_not_damage_source_or_destination(tmp_path):
-    info = ZipInfo('opaque.bin')
+@pytest.mark.parametrize('entry_name', ['opaque.bin', 'opaque/'])
+def test_failed_save_does_not_damage_source_or_destination(tmp_path, entry_name):
+    info = ZipInfo(entry_name)
     info.compress_type = ZIP_STORED
     original = rewrite(Package.new().bytes(), extra=[(info, b'opaque payload')])
-    source = original.replace(b'opaque payload', b'broken payload')  # Same length, now invalid CRC in an untouched part.
+    source = original.replace(b'opaque payload', b'broken payload')  # Same length, now invalid CRC in an untouched entry.
     path = tmp_path / 'source.docx'
     path.write_bytes(source)
     package = Package(source)
     from oxml import Document
     report = Document.from_bytes(source).validate()
-    assert any(i['rule_id'] == 'archive-integrity' and i['part_uri'] == '/opaque.bin' for i in report['issues'])
-    with pytest.raises(ValueError, match='checksum'): package.read_part('/opaque.bin')
+    assert any(i['rule_id'] == 'archive-integrity' and i['part_uri'] == f'/{entry_name}' for i in report['issues'])
+    if not entry_name.endswith('/'):
+        with pytest.raises(ValueError, match='checksum'): package.read_part(f'/{entry_name}')
     package.replace_part(package.main_part, b'<changed/>')
     with pytest.raises(ValueError, match='checksum'): package.save(str(path))
     assert path.read_bytes() == source

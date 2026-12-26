@@ -1,8 +1,10 @@
 //! Conservative body comparison using the same native revision operations as explicit edits.
 use crate::{
-    error::{unsupported, Error, Result}, package::Package, revisions::{self, Metadata}, text::{self, View, R, W, W14, XML}, xml::{Attribute, Document, NodeKind}
+    error::{unsupported, Error, Result}, package::{self, Package}, revisions::{self, Metadata}, text::{self, View, R, W, W14, XML},
+    xml::{Attribute, Document, NodeKind}
 };
 use pyo3::prelude::*;
+use similar::{algorithms::{myers, Capture, Replace}, DiffTag};
 use std::{collections::{BTreeMap, HashMap, HashSet}, ops::Range};
 use text::Row;
 use unicode_segmentation::UnicodeSegmentation;
@@ -56,14 +58,16 @@ fn props(doc: &Document, id: usize, name: &str, omit: &[&str]) -> Result<Propert
 }
 #[derive(PartialEq, Eq)]
 enum Payload { Xml(Key), Bytes(Vec<u8>) }
-type Relationships = Vec<(String, String, Option<String>, String)>;
+type Relationships = Vec<(String, String, String, String)>;
 #[derive(PartialEq, Eq)]
 struct Dependencies { parts: BTreeMap<String, (String, Payload)>, relationships: BTreeMap<String, Relationships> }
-fn dependencies(package: &Package) -> Result<Dependencies> {
+fn dependencies(package: &Package) -> Result<(Dependencies, HashMap<String, String>)> {
     let mut package = package.lock()?;
+    let main = package.main_part().to_string();
     let mut result = Dependencies { parts: BTreeMap::new(), relationships: BTreeMap::new() };
+    let mut links = HashMap::new();
     let mut names = vec!["/".to_owned()];
-    names.extend(package.part_names().into_iter().filter(|name| name.to_lowercase() != "/[content_types].xml" && !name.to_lowercase().ends_with(".rels")));
+    names.extend(package.part_names().into_iter().filter(|name| !package::is_metadata(name)));
     for uri in names {
         if uri != "/" {
             let content_type = package.content_type(&uri)?;
@@ -71,7 +75,7 @@ fn dependencies(package: &Package) -> Result<Dependencies> {
                 content_type.as_str(),
                 "application/vnd.openxmlformats-package.core-properties+xml" | "application/vnd.openxmlformats-officedocument.extended-properties+xml"
             ) { continue; }
-            if uri != package.main_part() {
+            if uri != main {
                 let payload = if content_type.ends_with("xml") {
                     let tree = package.load_xml(&uri)?;
                     let doc = tree.read()?;
@@ -82,90 +86,24 @@ fn dependencies(package: &Package) -> Result<Dependencies> {
         }
         let mut relationships = Vec::new();
         for rel in package.relationships(&uri)? {
-            if rel.kind.ends_with("/hyperlink") { continue; }
+            if uri == main && rel.kind.ends_with("/hyperlink") { links.insert(rel.id, rel.target); continue; }
             if uri == "/" && matches!(
                 rel.kind.as_str(), "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
                     | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"
             ) { continue; }
-            let target = if rel.mode == "External" { Some(rel.target) } else { Some(package.relationship_target(&uri, &rel.target)?) };
+            let target = if rel.mode == "External" { rel.target } else { package.relationship_target(&uri, &rel.target)? };
             relationships.push((if uri == "/" { String::new() } else { rel.id }, rel.kind, target, rel.mode));
         }
         relationships.sort();
         result.relationships.insert(uri, relationships);
     }
-    Ok(result)
+    Ok((result, links))
 }
 pub struct Opcode { pub equal: bool, pub old: Range<usize>, pub new: Range<usize> }
-fn middle_snake<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize, usize, usize) {
-    let (n, m) = (old.len() as isize, new.len() as isize);
-    let (delta, max_d) = (n - m, ((n + m + 1) / 2) as usize);
-    let (odd, off) = ((delta & 1) != 0, max_d as isize + 1);
-    let (mut vf, mut vb) = (vec![0isize; 2 * max_d + 3], vec![0isize; 2 * max_d + 3]);
-    let at = |k: isize| (k + off) as usize;
-    for d in 0..=max_d as isize {
-        for k in (-d..=d).step_by(2) {
-            let mut x = if k == -d || (k != d && vf[at(k - 1)] < vf[at(k + 1)]) { vf[at(k + 1)] } else { vf[at(k - 1)] + 1 };
-            let mut y = x - k;
-            let (x0, y0) = (x, y);
-            while x < n && y >= 0 && y < m && old[x as usize] == new[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            vf[at(k)] = x;
-            if odd && k >= delta - (d - 1) && k <= delta + (d - 1) && y0 >= 0 && x <= n && y <= m && x + vb[at(delta - k)] >= n {
-                return (x0 as usize, y0 as usize, x as usize, y as usize);
-            }
-        }
-        for rk in (-d..=d).step_by(2) {
-            let mut rx = if rk == -d || (rk != d && vb[at(rk - 1)] < vb[at(rk + 1)]) { vb[at(rk + 1)] } else { vb[at(rk - 1)] + 1 };
-            let mut ry = rx - rk;
-            let (rx0, ry0) = (rx, ry);
-            while rx < n && ry >= 0 && ry < m && old[(n - 1 - rx) as usize] == new[(m - 1 - ry) as usize] {
-                rx += 1;
-                ry += 1;
-            }
-            vb[at(rk)] = rx;
-            let k = delta - rk;
-            if !odd && k >= -d && k <= d && ry0 >= 0 && rx <= n && ry <= m && vf[at(k)] + rx >= n {
-                return ((n - rx) as usize, (m - ry) as usize, (n - rx0) as usize, (m - ry0) as usize);
-            }
-        }
-    }
-    unreachable!()
-}
-fn diff_rec<T: PartialEq>(old: &[T], new: &[T], oa: usize, na: usize, out: &mut Vec<Opcode>) {
-    let pre = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    if pre > 0 { out.push(Opcode { equal: true, old: oa..oa + pre, new: na..na + pre }); }
-    let (old, new, oa, na) = (&old[pre..], &new[pre..], oa + pre, na + pre);
-    let suf = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
-    let (old_mid, new_mid) = (&old[..old.len() - suf], &new[..new.len() - suf]);
-    if old_mid.is_empty() || new_mid.is_empty() {
-        if !old_mid.is_empty() || !new_mid.is_empty() { out.push(Opcode { equal: false, old: oa..oa + old_mid.len(), new: na..na + new_mid.len() }); }
-    } else {
-        let (x0, y0, x1, y1) = middle_snake(old_mid, new_mid);
-        diff_rec(&old_mid[..x0], &new_mid[..y0], oa, na, out);
-        if x1 > x0 { out.push(Opcode { equal: true, old: oa + x0..oa + x1, new: na + y0..na + y1 }); }
-        diff_rec(&old_mid[x1..], &new_mid[y1..], oa + x1, na + y1, out);
-    }
-    if suf > 0 {
-        let (os, ns) = (oa + old_mid.len(), na + new_mid.len());
-        out.push(Opcode { equal: true, old: os..os + suf, new: ns..ns + suf });
-    }
-}
 pub fn myers_diff<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Opcode> {
-    let mut raw = Vec::new();
-    diff_rec(old, new, 0, 0, &mut raw);
-    let mut merged: Vec<Opcode> = Vec::new();
-    for op in raw {
-        match merged.last_mut() {
-            Some(prev) if prev.equal == op.equal => {
-                prev.old.end = op.old.end;
-                prev.new.end = op.new.end;
-            }
-            _ => merged.push(op),
-        }
-    }
-    merged
+    let mut diff = Replace::new(Capture::new());
+    myers::diff_deadline_raw(&mut diff, old, 0..old.len(), new, 0..new.len(), None).unwrap();
+    diff.into_inner().into_ops().into_iter().map(|op| Opcode { equal: op.tag() == DiffTag::Equal, old: op.old_range(), new: op.new_range() }).collect()
 }
 /// Map Unicode word-diff ranges to the character positions used by native text operations.
 fn opcodes(before: &str, after: &str) -> Vec<Opcode> {
@@ -190,9 +128,7 @@ fn replace_properties(doc: &mut Document, paragraph: usize, properties: &Documen
     let index = old.map(|id| doc.position(id).map(|(_, i)| i)).transpose()?.unwrap_or(0);
     let current = doc.import_at(properties, properties.root, paragraph, index)?;
     if let Some(old) = old {
-        for child in doc.node(old)?.children.clone() {
-            if matches!(text::name(doc, child), Some("rPr" | "sectPr")) { doc.move_node(child, current, doc.node(current)?.children.len())?; }
-        }
+        revisions::move_ppr_tails(doc, old, current)?;
         doc.remove(old)?;
     }
     Ok(())
@@ -341,7 +277,7 @@ fn paragraph_properties(doc: &mut Document, scope: usize, last: usize, revised: 
     let omit = ["rPr", "sectPr"];
     if props(doc, last, "pPr", &omit)? != props(revised, right, "pPr", &omit)? {
         let properties = properties_document(revised, right, "pPr", &omit)?;
-        if inserted { replace_properties(doc, last, &properties)?; } else { revisions::format(doc, scope, last, &properties, None, metadata)?; }
+        if inserted { replace_properties(doc, last, &properties)?; } else { revisions::format(doc, scope, last, &properties, metadata)?; }
     }
     Ok(())
 }
@@ -402,7 +338,7 @@ fn pair_properties(
         for (paragraph, start, end, properties) in run_formatting(doc, group, revised)? {
             let projected = text::paragraph(doc, paragraph, View::Current)?;
             let selection = text::preflight(doc, paragraph, &projected, start, end, false, false)?;
-            for run in text::isolate(doc, selection, false)?.runs { revisions::format(doc, scope, run, &properties, None, metadata)?; }
+            for run in text::isolate(doc, selection, false)?.runs { revisions::format(doc, scope, run, &properties, metadata)?; }
         }
     }
     Ok(())
@@ -434,12 +370,11 @@ fn settle_bookmarks(doc: &mut Document, scope: usize, metadata: &mut Metadata) -
 }
 
 /// Queue a paragraph region; an insertion with no old paragraph goes before `following`, which must be a paragraph.
-fn queue(doc: &Document, rows: &[Row], olds: &[usize], news: &[usize], following: Option<usize>, regions: &mut Vec<Region>) -> Result<()> {
+fn queue(doc: &Document, rows: &HashMap<usize, &Row>, olds: &[usize], news: &[usize], following: Option<usize>, regions: &mut Vec<Region>) -> Result<()> {
     if olds.is_empty() && news.is_empty() { return Ok(()); }
     let anchor = olds.first().copied().or(following).filter(|&id| text::name(doc, id) == Some("p"))
         .ok_or_else(|| unsupported("Paragraph changes beside tables need a neighbouring paragraph"))?;
-    let position = rows.iter().find(|row| row.paragraph == Some(anchor)).map(|row| row.position)
-        .ok_or_else(|| Error::Invalid("Paragraph is outside the comparison story".into()))?;
+    let position = rows.get(&anchor).map(|row| row.position).ok_or_else(|| Error::Invalid("Paragraph is outside the comparison story".into()))?;
     regions.push(Region { old: olds.to_vec(), new: news.to_vec(), position });
     Ok(())
 }
@@ -456,7 +391,7 @@ fn table_parts(source: &Document, id: usize, content: &str, properties: &[&str])
     Ok((keys, children))
 }
 /// Paired tables with the same grid compare cell by cell; any structural difference is refused.
-fn plan_table(doc: &Document, rows: &[Row], old: usize, cx: &Cx, new: usize, regions: &mut Vec<Region>) -> Result<()> {
+fn plan_table(doc: &Document, rows: &HashMap<usize, &Row>, old: usize, cx: &Cx, new: usize, regions: &mut Vec<Region>) -> Result<()> {
     let (old_keys, old_rows) = table_parts(doc, old, "tr", &["tblPr", "tblGrid"])?;
     let (new_keys, new_rows) = table_parts(cx.revised, new, "tr", &["tblPr", "tblGrid"])?;
     if old_keys != new_keys || old_rows.len() != new_rows.len() { return Err(unsupported("Changed table structure or row count is unsupported")); }
@@ -474,46 +409,46 @@ fn plan_table(doc: &Document, rows: &[Row], old: usize, cx: &Cx, new: usize, reg
     Ok(())
 }
 /// Align the block children of paired containers and queue the paragraph regions to diff, descending into paired tables.
-fn plan(doc: &Document, rows: &[Row], old_parent: usize, cx: &Cx, new_parent: usize, regions: &mut Vec<Region>) -> Result<()> {
+fn plan(doc: &Document, rows: &HashMap<usize, &Row>, old_parent: usize, cx: &Cx, new_parent: usize, regions: &mut Vec<Region>) -> Result<()> {
     let revised = cx.revised;
     let blocks = |source: &Document, parent: usize| {
         source.element_children(parent).map(|ids| ids.filter(|&id| text::name(source, id) != Some("tcPr")).collect::<Vec<_>>())
     };
     let (old, new) = (blocks(doc, old_parent)?, blocks(revised, new_parent)?);
-    let old_keys = old.iter().map(|&id| block(doc, id, &cx.links[0])).collect::<Result<Vec<_>>>()?;
+    let old_keys = old.iter().map(|&id| match rows.get(&id) {
+        Some(row) => Ok(Block::Paragraph(row.projection.text.clone())), None => block(doc, id, &cx.links[0])
+    }).collect::<Result<Vec<_>>>()?;
     let new_keys = new.iter().map(|&id| block(revised, id, &cx.links[1])).collect::<Result<Vec<_>>>()?;
-    let mut segments: Vec<(bool, Vec<usize>, Vec<usize>)> = Vec::new();
-    for op in myers_diff(&old_keys, &new_keys) {
-        if op.equal { segments.extend(op.old.zip(op.new).map(|(oi, ni)| (true, vec![old[oi]], vec![new[ni]]))); }
-        else { segments.push((false, old[op.old].to_vec(), new[op.new].to_vec())); }
-    }
     // A change absorbs the equal paragraph before it when that paragraph's trailing separator changed: the mark before
     // a table or the end of the container is never inserted or deleted, so the change is carried by that paragraph's text.
-    let mut merged: Vec<(bool, Vec<usize>, Vec<usize>)> = Vec::new();
-    for (equal, olds, news) in segments {
-        match merged.last() {
-            Some((true, previous_old, previous_new))
-                if !equal && text::name(doc, previous_old[0]) == Some("p") && tokens(doc, previous_old)? != tokens(revised, previous_new)? =>
-            {
-                let (_, mut old_ids, mut new_ids) = merged.pop().unwrap();
-                old_ids.extend(olds);
-                new_ids.extend(news);
-                merged.push((false, old_ids, new_ids));
+    let trailing_p = |source: &Document, list: &[usize], i: usize| list.get(i + 1).is_some_and(|&next| text::name(source, next) == Some("p"));
+    let mut merged: Vec<Opcode> = Vec::new();
+    for mut op in myers_diff(&old_keys, &new_keys) {
+        if !op.equal {
+            if let Some(prev) = merged.last_mut().filter(|p| p.equal && !p.old.is_empty()) {
+                let (oi, ni) = (prev.old.end - 1, prev.new.end - 1);
+                if text::name(doc, old[oi]) == Some("p") && trailing_p(doc, &old, oi) != trailing_p(revised, &new, ni) {
+                    (prev.old.end, prev.new.end, op.old.start, op.new.start) = (oi, ni, oi, ni);
+                    if prev.old.is_empty() { merged.pop(); }
+                }
             }
-            _ => merged.push((equal, olds, news)),
         }
+        merged.push(op);
     }
     let table = |source: &Document, id: usize| text::name(source, id) == Some("tbl");
-    for (i, (equal, olds, news)) in merged.iter().enumerate() {
-        let following = merged[i + 1..].iter().find_map(|(_, following, _)| following.first().copied());
-        if *equal {
-            if text::name(doc, olds[0]) == Some("p")
-                && key(doc, olds[0], &[], true, None, Some(&cx.links[0]))? != key(revised, news[0], &[], true, None, Some(&cx.links[1]))? {
-                    queue(doc, rows, olds, news, following, regions)?;
-                }
+    for op in &merged {
+        let following = old.get(op.old.end).copied();
+        if op.equal {
+            for (oi, ni) in op.old.clone().zip(op.new.clone()) {
+                if text::name(doc, old[oi]) == Some("p")
+                    && key(doc, old[oi], &[], true, None, Some(&cx.links[0]))? != key(revised, new[ni], &[], true, None, Some(&cx.links[1]))? {
+                        queue(doc, rows, &old[oi..oi + 1], &new[ni..ni + 1], old.get(oi + 1).copied(), regions)?;
+                    }
+            }
             continue;
         }
         // A change mixing paragraphs and tables splits at the tables, which pair in order.
+        let (olds, news) = (&old[op.old.clone()], &new[op.new.clone()]);
         let old_tables = olds.iter().copied().filter(|&id| table(doc, id)).collect::<Vec<_>>();
         let new_tables = news.iter().copied().filter(|&id| table(revised, id)).collect::<Vec<_>>();
         if old_tables.len() != new_tables.len() || olds.iter().any(|&id| !table(doc, id) && text::name(doc, id) != Some("p"))
@@ -531,41 +466,40 @@ fn plan(doc: &Document, rows: &[Row], old_parent: usize, cx: &Cx, new_parent: us
 }
 pub fn compare_packages(original: &Package, revised: &Package, author: &str, date: Option<&str>) -> Result<Package> {
     let main = original.main_part()?;
-    if main != revised.main_part()? || dependencies(original)? != dependencies(revised)? {
-        return Err(unsupported("Changed content or formatting dependencies are unsupported"));
-    }
-    for package in [original, revised] {
-        let tree = package.xml(&main)?;
-        let doc = tree.read()?;
-        if doc.descendants(doc.root)?.any(|id| text::revision_name(&doc, id).is_some()) {
-            return Err(unsupported("Resolve existing revisions before comparing documents"));
+    if main != revised.main_part()? { return Err(unsupported("Changed content or formatting dependencies are unsupported")); }
+    let ((old_deps, old_links), (new_deps, new_links)) = (dependencies(original)?, dependencies(revised)?);
+    if old_deps != new_deps { return Err(unsupported("Changed content or formatting dependencies are unsupported")); }
+    let (old_tree, other) = (original.xml(&main)?, revised.xml(&main)?);
+    let mut metadata = {
+        let (old_doc, new_doc) = (old_tree.read()?, other.read()?);
+        let body = |doc: &Document| -> Result<usize> {
+            if doc.descendants(doc.root)?.any(|id| text::revision_name(doc, id).is_some()) {
+                return Err(unsupported("Resolve existing revisions before comparing documents"));
+            }
+            let body = text::child(doc, doc.root, "body").ok_or_else(|| Error::Invalid("Expected a document body".into()))?;
+            if doc.element_children(doc.root)?.any(|id| id != body) { return Err(unsupported("Extra document-root content is unsupported")); }
+            Ok(body)
+        };
+        let (old_body, new_body) = (body(&old_doc)?, body(&new_doc)?);
+        if text::name(&old_doc, old_doc.root) != Some("document") || text::name(&new_doc, new_doc.root) != Some("document")
+            || attrs(&old_doc, old_doc.root, true, None)? != attrs(&new_doc, new_doc.root, true, None)? {
+                return Err(unsupported("Changed document-root attributes or non-Transitional vocabulary are unsupported"));
+            }
+        if attrs(&old_doc, old_body, true, None)? != attrs(&new_doc, new_body, true, None)? {
+            return Err(unsupported("Changed body attributes are unsupported"));
         }
-    }
-    let hyperlinks = |package: &Package| -> Result<HashMap<String, String>> {
-        Ok(package.lock()?.relationships(&main)?.into_iter().filter(|rel| rel.kind.ends_with("/hyperlink")).map(|rel| (rel.id, rel.target)).collect())
+        Metadata::new(&old_doc, author, date)?
     };
-    let links = [hyperlinks(original)?, hyperlinks(revised)?];
     let result = Package::from_bytes(&original.to_bytes()?)?;
     let tree = result.xml(&main)?;
-    let other = revised.xml(&main)?;
     let revised = other.read()?;
     tree.edit(|doc| {
         let scope = doc.root;
-        if text::name(doc, doc.root) != Some("document") || text::name(&revised, revised.root) != Some("document")
-            || attrs(doc, doc.root, true, None)? != attrs(&revised, revised.root, true, None)? {
-                return Err(unsupported("Changed document-root attributes or non-Transitional vocabulary are unsupported"));
-            }
-        let old_body = text::child(doc, doc.root, "body").ok_or_else(|| Error::Invalid("Expected a document body".into()))?;
-        let new_body = text::child(&revised, revised.root, "body").ok_or_else(|| Error::Invalid("Expected a document body".into()))?;
-        for (source, body) in [(&*doc, old_body), (&*revised, new_body)] {
-            if source.element_children(source.root)?.any(|id| id != body) { return Err(unsupported("Extra document-root content is unsupported")); }
-        }
-        if attrs(doc, old_body, true, None)? != attrs(&revised, new_body, true, None)? { return Err(unsupported("Changed body attributes are unsupported")); }
-        let cx = Cx { revised: &revised, links };
+        let cx = Cx { revised: &revised, links: [old_links, new_links] };
         let rows = text::paragraphs(doc, scope, View::Current)?;
+        let by_id = rows.iter().filter_map(|row| row.paragraph.map(|p| (p, row))).collect();
         let mut regions = Vec::new();
-        plan(doc, &rows, old_body, &cx, new_body, &mut regions)?;
-        let mut metadata = Metadata::new(doc, author, date)?;
+        plan(doc, &by_id, text::child(doc, doc.root, "body").unwrap(), &cx, text::child(&revised, revised.root, "body").unwrap(), &mut regions)?;
         for region in regions.iter().rev() { region_diff(doc, scope, region, &cx, &mut metadata)?; }
         settle_bookmarks(doc, scope, &mut metadata)
     })?;

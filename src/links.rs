@@ -147,14 +147,11 @@ impl Bookmark {
     #[getter]
     pub fn id(&self) -> Result<i64> { integer(self.xml().attribute(self.element, W, "id")?.as_deref()) }
     #[getter]
-    pub fn range(&self) -> Result<Range> {
-        let story = &self.bookmarks.story;
-        story.range_native(story.position_native(self.element)?, story.position_native(self.end()?)?)
-    }
+    pub fn range(&self) -> Result<Range> { self.bookmarks.story.marker_range(self.element, self.end()?) }
     pub fn remove(&self) -> Result<()> {
         editable(&self.bookmarks.story)?;
         let end = self.end()?;
-        self.range()?;
+        self.bookmarks.story.marker_range(self.element, end)?;
         self.xml().edit(|doc| { doc.remove(end)?; doc.remove(self.element) })
     }
     #[pyo3(signature=(text=None, switches=""))]

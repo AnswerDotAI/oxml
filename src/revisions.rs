@@ -37,10 +37,12 @@ impl Metadata {
     }
 }
 pub fn runs(doc: &Document, id: usize) -> Result<Vec<usize>> {
-    if !matches!(name(doc, id), Some("ins" | "del")) || doc.node(id)?.parent.is_none_or(|p| name(doc, p) != Some("p")) {
-        return Err(unsupported("Only inline insertion/deletion wrappers directly in paragraphs are supported"));
-    }
-    context(doc, doc.node(id)?.parent.unwrap())?;
+    let parent = doc.node(id).ok().and_then(|n| n.parent).filter(|&p| name(doc, p) == Some("p"));
+    let (deleted, parent) = match (name(doc, id), parent) {
+        (Some("ins"), Some(p)) => (false, p), (Some("del"), Some(p)) => (true, p),
+        _ => return Err(unsupported("Only inline insertion/deletion wrappers directly in paragraphs are supported"))
+    };
+    context(doc, parent)?;
     let mut result = Vec::new();
     for &run in &doc.node(id)?.children {
         let node = doc.node(run)?;
@@ -53,13 +55,12 @@ pub fn runs(doc: &Document, id: usize) -> Result<Vec<usize>> {
             return Err(unsupported("Revision contains nested revisions or unsupported non-run content"));
         }
         for &item in &node.children {
-            if token(doc, item)? == OPAQUE { return Err(unsupported("Revision contains an unsupported run payload")); }
+            if is_opaque_run_item(doc, item)? { return Err(unsupported("Revision contains an unsupported run payload")); }
             if doc.node(item)?.element().is_none() { continue; }
             let local = name(doc, item);
-            if matches!(local, Some("t" | "delText" | "instrText" | "delInstrText"))
-                && matches!(local, Some("t" | "instrText")) == (name(doc, id) == Some("del")) {
-                    return Err(unsupported("Revision contains text with the wrong insertion/deletion form"));
-                }
+            if matches!(local, Some("t" | "delText" | "instrText" | "delInstrText")) && matches!(local, Some("t" | "instrText")) == deleted {
+                return Err(unsupported("Revision contains text with the wrong insertion/deletion form"));
+            }
             if local == Some("rPr") {
                 if doc.descendants(item)?.any(|id| revision_name(doc, id).is_some()) { return Err(unsupported("Run-property revisions are unsupported")); }
             } else if !doc.only_text(item)? { return Err(unsupported("Revision text contains nested XML")); }
@@ -136,45 +137,46 @@ pub fn property_change(doc: &Document, id: usize) -> Result<(usize, usize)> {
     }
     Ok((current, previous))
 }
-fn check(doc: &Document, id: usize, following: Option<usize>) -> Result<()> {
-    if matches!(name(doc, id), Some("rPrChange" | "pPrChange")) { property_change(doc, id)?; }
-    else if boundary_paragraph(doc, id).is_some() { check_boundary(doc, id, following)?; }
-    else { runs(doc, id)?; }
+pub(crate) fn move_ppr_tails(doc: &mut Document, from: usize, to: usize) -> Result<()> {
+    for child in doc.node(from)?.children.clone() {
+        if matches!(name(doc, child), Some("rPr" | "sectPr")) { doc.move_node(child, to, doc.node(to)?.children.len())?; }
+    }
     Ok(())
 }
-fn checked_apply(doc: &mut Document, id: usize, accept: bool, following: Option<usize>) -> Result<()> {
+enum Action { Property(usize, usize), Boundary(usize, usize), Inline(Vec<usize>) }
+fn check(doc: &Document, id: usize, following: Option<usize>) -> Result<Action> {
     if matches!(name(doc, id), Some("rPrChange" | "pPrChange")) {
-        let (current, previous) = property_change(doc, id)?;
-        if accept { return doc.remove(id); }
-        let (parent, index) = doc.position(current)?;
-        let restored = doc.copy(previous, parent.unwrap(), index)?;
-        if name(doc, current) == Some("pPr") {
-            for child in doc.node(current)?.children.clone() {
-                if matches!(name(doc, child), Some("rPr" | "sectPr")) { doc.move_node(child, restored, doc.node(restored)?.children.len())?; }
-            }
-        }
-        return doc.remove(current);
-    }
-    if boundary_paragraph(doc, id).is_some() {
-        let (paragraph, following) = check_boundary(doc, id, following)?;
-        if (name(doc, id) == Some("ins")) == accept { doc.remove(id)?; }
-        else { text::join(doc, paragraph, following)?; }
-        return Ok(());
-    }
-    if (name(doc, id) == Some("ins")) == accept {
-        if name(doc, id) == Some("del") {
-            let runs = doc.element_children(id)?.collect::<Vec<_>>();
-            rename_text(doc, &runs, false)?;
-        }
-        let (parent, mut index) = doc.position(id)?;
-        for child in doc.node(id)?.children.clone() {
-            doc.move_node(child, parent.unwrap(), index)?;
-            index += 1;
-        }
-    }
-    doc.remove(id)
+        let (c, p) = property_change(doc, id)?;
+        Ok(Action::Property(c, p))
+    } else if boundary_paragraph(doc, id).is_some() { let (p, f) = check_boundary(doc, id, following)?; Ok(Action::Boundary(p, f)) }
+    else { Ok(Action::Inline(runs(doc, id)?)) }
 }
-pub fn apply(doc: &mut Document, id: usize, accept: bool) -> Result<()> { check(doc, id, None)?; checked_apply(doc, id, accept, None) }
+fn checked_apply(doc: &mut Document, id: usize, action: Action, accept: bool) -> Result<()> {
+    match action {
+        Action::Property(current, previous) => {
+            if accept { return doc.remove(id); }
+            let (parent, index) = doc.position(current)?;
+            let restored = doc.copy(previous, parent.unwrap(), index)?;
+            if name(doc, current) == Some("pPr") { move_ppr_tails(doc, current, restored)?; }
+            doc.remove(current)
+        }
+        Action::Boundary(paragraph, following) => {
+            if (name(doc, id) == Some("ins")) == accept { doc.remove(id) } else { text::join(doc, paragraph, following).map(|_| ()) }
+        }
+        Action::Inline(runs) => {
+            if (name(doc, id) == Some("ins")) == accept {
+                if name(doc, id) == Some("del") { rename_text(doc, &runs, false)?; }
+                let (parent, mut index) = doc.position(id)?;
+                for child in doc.node(id)?.children.clone() {
+                    doc.move_node(child, parent.unwrap(), index)?;
+                    index += 1;
+                }
+            }
+            doc.remove(id)
+        }
+    }
+}
+pub fn apply(doc: &mut Document, id: usize, accept: bool) -> Result<()> { let action = check(doc, id, None)?; checked_apply(doc, id, action, accept) }
 fn collect_with_successors(doc: &Document, scope: usize) -> Result<(Vec<usize>, HashMap<usize, usize>)> {
     fn visit(doc: &Document, id: usize, revisions: &mut Vec<usize>, successors: &mut HashMap<usize, usize>) -> Result<()> {
         if revision_name(doc, id).is_some() { revisions.push(id); return Ok(()); }
@@ -192,9 +194,8 @@ fn collect_with_successors(doc: &Document, scope: usize) -> Result<(Vec<usize>, 
 pub fn collect(doc: &Document, scope: usize) -> Result<Vec<usize>> { collect_with_successors(doc, scope).map(|v| v.0) }
 pub fn apply_all(doc: &mut Document, scope: usize, accept: bool) -> Result<usize> {
     let (ids, successors) = collect_with_successors(doc, scope)?;
-    let following = |doc: &Document, id| boundary_paragraph(doc, id).and_then(|p| successors.get(&p).copied());
-    for &id in &ids { check(doc, id, following(doc, id))?; }
-    for &id in &ids { checked_apply(doc, id, accept, following(doc, id))?; }
+    let actions = ids.iter().map(|&id| check(doc, id, boundary_paragraph(doc, id).and_then(|p| successors.get(&p).copied()))).collect::<Result<Vec<_>>>()?;
+    for (&id, action) in ids.iter().zip(actions) { checked_apply(doc, id, action, accept)?; }
     Ok(ids.len())
 }
 pub fn revision_text(doc: &Document, id: usize) -> Result<String> {
@@ -205,7 +206,7 @@ pub fn revision_text(doc: &Document, id: usize) -> Result<String> {
     for run in runs(doc, id)? { for &item in &doc.node(run)?.children { result.push_str(&token(doc, item)?); } }
     Ok(result)
 }
-pub fn format(doc: &mut Document, scope: usize, target: usize, properties: &Document, previous: Option<Document>, attrs: &mut Metadata) -> Result<usize> {
+pub fn format(doc: &mut Document, scope: usize, target: usize, properties: &Document, attrs: &mut Metadata) -> Result<usize> {
     let expected = match name(doc, target) {
         Some("r") => "rPr", Some("p") => "pPr", _ => return Err(invalid("Formatting target requires a run or paragraph"))
     };
@@ -222,10 +223,7 @@ pub fn format(doc: &mut Document, scope: usize, target: usize, properties: &Docu
         || old.is_some_and(|id| doc.descendants(id).unwrap().any(|id| revision_name(doc, id).is_some())) {
             return Err(unsupported("Nested or conflicting property revision history is unsupported"));
         }
-    let mut previous = match (previous, old) {
-        (Some(previous), _) => previous, (None, Some(id)) => shell(doc, Some(id), &doc.node(id)?.children)?,
-        (None, None) => Document::from_element(word_element(expected))
-    };
+    let mut previous = match old { Some(id) => shell(doc, Some(id), &doc.node(id)?.children)?, None => Document::from_element(word_element(expected)) };
     // Property elements need their ordinary run/paragraph context for schema ordering.
     let mut replacement = shell(doc, Some(target), &[])?;
     let replacement_root = replacement.import(properties, properties.root, Some(replacement.root))?;
@@ -255,14 +253,13 @@ pub fn apply_replacement(
     if multiline && name(doc, scope) == Some("p") {
         return Err(unsupported("Tracked paragraph creation requires a containing Story, not paragraph-only scope"));
     }
+    if !multiline && parts[0].start == parts[0].end && chunks[0].is_empty() { return Ok(Vec::new()); }
     let deletions = parts.iter().map(|p| if p.start < p.end { attrs.element("del", None).map(Some) } else { Ok(None) }).collect::<Result<Vec<_>>>()?;
     let old_breaks = (1..parts.len()).map(|_| attrs.element("del", None)).collect::<Result<Vec<_>>>()?;
     let insertions = chunks.iter().map(|chunk| if chunk.is_empty() { Ok(None) } else { attrs.element("ins", None).map(Some) }).collect::<Result<Vec<_>>>()?;
     let new_breaks = (1..chunks.len()).map(|_| attrs.element("ins", None)).collect::<Result<Vec<_>>>()?;
-    if !multiline && parts[0].start == parts[0].end && chunks[0].is_empty() { return Ok(Vec::new()); }
     let isolated = parts.into_iter().map(|p| isolate(doc, p, true)).collect::<Result<Vec<_>>>()?;
     let mut created = Vec::new();
-    let prefix = if multiline { isolated[0].index - content_start(doc, isolated[0].paragraph)? } else { 0 };
     for (part, deletion) in isolated.iter().zip(&deletions) {
         if let Some(deletion) = deletion {
             let element = attach(doc, part.paragraph, part.index, deletion)?;
@@ -271,9 +268,10 @@ pub fn apply_replacement(
             created.push(element);
         }
     }
-    for (part, mark) in isolated.iter().zip(old_breaks) { created.push(add_mark(doc, part.paragraph, &mark)?); }
     let mut paragraph = isolated[0].paragraph;
-    let mut index = if multiline { content_start(doc, paragraph)? + prefix } else { isolated[0].index } + usize::from(deletions[0].is_some());
+    let shift = usize::from(!old_breaks.is_empty() && unique_child(doc, paragraph, "pPr")?.is_none());
+    for (part, mark) in isolated.iter().zip(old_breaks) { created.push(add_mark(doc, part.paragraph, &mark)?); }
+    let mut index = isolated[0].index + shift + usize::from(deletions[0].is_some());
     for (i, insertion) in insertions.iter().enumerate() {
         if let Some(insertion) = insertion {
             let element = attach(doc, paragraph, index, insertion)?;
@@ -325,7 +323,7 @@ pub fn revisions_format(py: Python<'_>, story: &Story, target: usize, properties
     py.detach(|| {
         story.xml.edit(|doc| {
             let mut attrs = Metadata::new(doc, author, date)?;
-            format(doc, story.element, target, &properties, None, &mut attrs)
+            format(doc, story.element, target, &properties, &mut attrs)
         })
     })
 }
