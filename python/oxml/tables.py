@@ -5,20 +5,19 @@ Row and column indices are 0-based, column widths are positive integer twips, an
 # - order: 8
 # - title: Tables
 from . import _core
-from .model import Tree
 
 __all__ = ['Table']
 
 class Table:
     "Live structural view over a rectangular `w:tbl` element; column edits affect every row."
-    def __init__(self, element): self._native = _core.Table(*element._ref)
+    def __init__(self, element): self._native,self._element = _core.Table(*element._ref),element._tree._element
     @classmethod
     def add(cls, parent, values, widths, index=None):
         "Insert a rectangular text table into `parent`; `widths` are positive integer twips."
         result = cls.__new__(cls)
+        result._element = parent._tree._element
         result._native = _core.Table.add(*parent._ref, [list(r) for r in values], list(widths), index)
         return result
-    def _element(self, ident): return Tree(self._native.xml)._element(ident)
     @property
     def element(self): return self._element(self._native.node_id)
     @property

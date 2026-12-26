@@ -3,6 +3,7 @@ from pathlib import Path
 from collections import Counter
 import pytest
 from oxml import Document, e
+from test_package import entries, rewrite
 
 FIXTURES = Path(__file__).parent/'fixtures'
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -74,3 +75,10 @@ def test_note_validation_has_absolute_package_dependencies_and_opaque_parts_stay
     assert {'/word/footnotes.xml', '/word/endnotes.xml'} <= set(report['scope']['part_uris'])
     assert 'opaque-part:/custom.xml' in report['coverage']['gaps'] and '/custom.xml' not in report['scope']['part_uris']
     assert doc.bytes() == before
+    doc.package.add_part('/custom.unknown', 'application/octet-stream', b'raw')
+    doc.package.add_relationship(doc.main.uri, 'urn:unknown', '/custom.unknown')
+    raw = doc.bytes()
+    ct = entries(raw)['[Content_Types].xml'].replace(b'<Override PartName="/custom.unknown" ContentType="application/octet-stream"/>', b'')
+    report = Document.from_bytes(rewrite(raw, [('[Content_Types].xml', ct)])).validate()
+    assert any(i['rule_id'] == 'part-content-type' and i['actual'].get('part_uri') == '/custom.unknown' for i in report['issues'])
+    assert '/word/document.xml' in report['scope']['part_uris']

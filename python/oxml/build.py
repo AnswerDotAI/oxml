@@ -27,6 +27,11 @@ class _Snapshot(_XML):
 class XML(_XML):
     "Detached XML expression that accepts snapshots of live `Element` instances as children."
     def _child(self, child): return _Snapshot(child) if isinstance(child, Element) else super()._child(child)
+    @property
+    def qname(self):
+        "The same (namespace URI, local name) pair as on a live element."
+        prefix,_,name = self.tag.rpartition(':')
+        return self.ns[prefix],name
     def bytes(self):
         "Serialize to UTF-8 XML bytes for insertion into a live tree, declaring every namespace binding."
         return self.render({}).encode('utf-8')

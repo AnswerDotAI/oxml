@@ -117,7 +117,7 @@ fn required<'a>(element: &'a Element, name: &str) -> Result<&'a str> {
     element.attribute("", name).filter(|s| !s.is_empty()).ok_or_else(|| invalid(format!("Missing {name} on OPC {}", element.name.local)))
 }
 
-fn is_metadata(uri: &str) -> bool { uri.eq_ignore_ascii_case(TYPES) || rels_source(uri).is_some() }
+pub(crate) fn is_metadata(uri: &str) -> bool { uri.eq_ignore_ascii_case(TYPES) || rels_source(uri).is_some() }
 
 /// Check content types, or the relationships of the part `source`.
 fn check_metadata(doc: &Document, source: Option<&str>) -> Result<()> {
@@ -126,37 +126,35 @@ fn check_metadata(doc: &Document, source: Option<&str>) -> Result<()> {
     let (namespace, local, kinds): (_, _, &[&str]) =
         if source.is_some() { (REL_NS, "Relationships", &["Relationship"]) } else { (CT_NS, "Types", &["Default", "Override"]) };
     if name.uri != namespace || name.local != local { return Err(invalid("Invalid OPC metadata root")); }
+    let mut keys = HashSet::new();
     for &id in &root.children {
         let node = doc.node(id)?;
         match &node.kind {
             NodeKind::Element(e) if e.name.uri == namespace => {
-                if !kinds.contains(&e.name.local.as_str()) { return Err(invalid(format!("Unsupported OPC metadata element: {}", e.name.local))); }
+                let kind = e.name.local.as_str();
+                if !kinds.contains(&kind) { return Err(invalid(format!("Unsupported OPC metadata element: {kind}"))); }
                 for &child in &node.children {
                     match &doc.node(child)?.kind {
                         NodeKind::Element(_) => return Err(invalid("OPC metadata records cannot contain elements")),
                         NodeKind::Text(t) if !t.trim().is_empty() => return Err(invalid("Unexpected text in OPC metadata")), _ => ()
                     }
                 }
+                if let Some(source) = source {
+                    if !keys.insert((kind, required(e, "Id")?.to_string())) { return Err(invalid("Duplicate relationship Id within one source part")); }
+                    required(e, "Type")?;
+                    let target = required(e, "Target")?;
+                    match e.attribute("", "TargetMode").unwrap_or("Internal") {
+                        "Internal" => { resolve_target(source, target)?; } "External" => (), _ => return Err(invalid("Invalid relationship TargetMode"))
+                    }
+                } else {
+                    let key = required(e, if kind == "Default" { "Extension" } else { "PartName" })?;
+                    if kind == "Override" { part_uri(key)?; }
+                    if !keys.insert((kind, key.to_ascii_lowercase())) { return Err(invalid("Duplicate content-type record")); }
+                    required(e, "ContentType")?;
+                }
             }
             NodeKind::Text(t) if !t.trim().is_empty() => return Err(invalid("Unexpected text in OPC metadata")),
             _ => (),
-        }
-    }
-    let mut keys = HashSet::new();
-    for (_, record) in records(doc) {
-        let kind = record.name.local.as_str();
-        if let Some(source) = source {
-            if !keys.insert((kind, required(record, "Id")?.to_string())) { return Err(invalid("Duplicate relationship Id within one source part")); }
-            required(record, "Type")?;
-            let target = required(record, "Target")?;
-            match record.attribute("", "TargetMode").unwrap_or("Internal") {
-                "Internal" => { resolve_target(source, target)?; } "External" => (), _ => return Err(invalid("Invalid relationship TargetMode"))
-            }
-        } else {
-            let key = required(record, if kind == "Default" { "Extension" } else { "PartName" })?;
-            if kind == "Override" { part_uri(key)?; }
-            if !keys.insert((kind, key.to_ascii_lowercase())) { return Err(invalid("Duplicate content-type record")); }
-            required(record, "ContentType")?;
         }
     }
     Ok(())
@@ -192,7 +190,7 @@ pub struct PackageData {
     signed: bool, loaded: BTreeMap<String, (Xml, u64)>, generations: BTreeMap<String, u64>, pub(crate) next_drawing_id: u32
 }
 
-/// Check every ZIP entry and map each part's lowercase name to the name it has in the archive.
+/// Check every ZIP entry and map each lowercase name to the name it has in the archive; directories keep a trailing '/'.
 fn read_names(data: &[u8], archive: &mut ZipArchive<Cursor<Arc<[u8]>>>) -> Result<BTreeMap<String, String>> {
     let mut names = BTreeMap::new();
     let (mut total, mut ranges) = (0_u64, Vec::new());
@@ -227,8 +225,6 @@ fn read_names(data: &[u8], archive: &mut ZipArchive<Cursor<Arc<[u8]>>>) -> Resul
     }
     ranges.sort_unstable();
     if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) { return Err(invalid("Overlapping ZIP entries are forbidden")); }
-    // Directories are ZIP records, not OPC parts; preserve them only as raw entries.
-    names.retain(|_, uri| !uri.ends_with('/'));
     Ok(names)
 }
 
@@ -272,9 +268,11 @@ impl PackageData {
 
     pub fn existing(&self, uri: &str) -> Result<String> {
         part_uri(uri)?;
-        self.names.get(&uri.to_ascii_lowercase()).filter(|name| self.changes.get(*name) != Some(&None)).cloned()
+        self.names.get(&uri.to_ascii_lowercase()).filter(|name| !name.ends_with('/') && self.changes.get(*name) != Some(&None)).cloned()
             .ok_or_else(|| Error::Missing(format!("No such OPC part: {uri}")))
     }
+
+    fn occupied(&self, uri: &str) -> bool { self.names.get(&uri.to_ascii_lowercase()).is_some_and(|n| n.ends_with('/') || self.changes.get(n) != Some(&None)) }
 
     pub fn data(&self, uri: &str) -> Result<Vec<u8>> {
         let name = self.existing(uri)?;
@@ -390,15 +388,19 @@ impl PackageData {
     }
 
     pub fn output(&mut self) -> Result<Vec<u8>> {
+        enum Entry<'a> { Replace(String, SimpleFileOptions, &'a [u8]), Copy(usize, Option<String>) }
         self.flush()?;
         if self.changes.is_empty() { return Ok(self.original.to_vec()); }
         self.editable()?;
         let mut archive = self.archive.clone();
+        let mut plan = Vec::with_capacity(archive.len());
         let (mut total, mut count) = (0_u64, 0);
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i).map_err(zip_error)?;
-            let size = match self.changes.get(&format!("/{}", entry.name().map_err(zip_error)?)) {
-                Some(Some(data)) => data.len() as u64, Some(None) => continue, None => entry.size()
+            let name = format!("/{}", entry.name().map_err(zip_error)?);
+            let size = match self.changes.get(&name) {
+                Some(Some(data)) => { plan.push(Entry::Replace(name, entry.options(), data)); data.len() as u64 } Some(None) => continue,
+                None => { plan.push(Entry::Copy(i, (!self.loaded.contains_key(&name)).then_some(name))); entry.size() }
             };
             total += size;
             count += 1;
@@ -411,22 +413,17 @@ impl PackageData {
         if count > MAX_ENTRIES || total > MAX_TOTAL { return Err(invalid("Saved package exceeds the 10,000 entry or 1 GiB uncompressed limit")); }
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.set_raw_comment(archive.comment().into()).map_err(zip_error)?;
-        for i in 0..archive.len() {
-            let entry = archive.by_index_raw(i).map_err(zip_error)?;
-            let name = format!("/{}", entry.name().map_err(zip_error)?);
-            match self.changes.get(&name) {
-                Some(Some(data)) => {
-                    writer.start_file(&name[1..], entry.options()).map_err(zip_error)?;
+        for item in plan {
+            match item {
+                Entry::Replace(name, options, data) => {
+                    writer.start_file(&name[1..], options).map_err(zip_error)?;
                     writer.write_all(data).map_err(zip_error)?;
                 }
-                Some(None) => {}
-                None if !entry.is_dir() && !self.loaded.contains_key(&name) => {
-                    drop(entry);
+                Entry::Copy(i, verify) => {
                     // raw_copy_file trusts the CRC. Verify decompression before accepting it.
-                    read_entry(&mut archive.by_index(i).map_err(zip_error)?, &name, &mut io::sink())?;
+                    if let Some(name) = verify { read_entry(&mut archive.by_index(i).map_err(zip_error)?, &name, &mut io::sink())?; }
                     writer.raw_copy_file(archive.by_index_raw(i).map_err(zip_error)?).map_err(zip_error)?;
                 }
-                None => writer.raw_copy_file(entry).map_err(zip_error)?,
             }
         }
         for (name, data) in added {
@@ -458,9 +455,9 @@ impl PackageData {
     pub fn main_part(&self) -> &str { &self.main }
 
     /// The first of the numbered names that no part has.
-    pub(crate) fn unused_uri(&self, name: impl Fn(usize) -> String) -> String { (0..).map(name).find(|uri| self.existing(uri).is_err()).unwrap() }
+    pub(crate) fn unused_uri(&self, name: impl Fn(usize) -> String) -> String { (0..).map(name).find(|uri| !self.occupied(uri)).unwrap() }
 
-    pub fn part_names(&self) -> Vec<String> { self.names.values().filter(|n| self.changes.get(*n) != Some(&None)).cloned().collect() }
+    pub fn part_names(&self) -> Vec<String> { self.names.values().filter(|n| !n.ends_with('/') && self.changes.get(*n) != Some(&None)).cloned().collect() }
 
     pub fn content_type(&mut self, uri: &str) -> Result<String> {
         let name = self.existing(uri)?;
@@ -482,7 +479,7 @@ impl PackageData {
 
     pub fn add_part(&mut self, uri: &str, content_type: &str, data: &[u8]) -> Result<()> {
         self.ordinary(uri)?;
-        if self.existing(uri).is_ok() { return Err(invalid("OPC part already exists")); }
+        if self.occupied(uri) { return Err(invalid("OPC part already exists")); }
         if content_type.contains("digital-signature") { return Err(invalid("Creating digital signatures is unsupported")); }
         if data.len() as u64 > MAX_PART { return Err(invalid("Part exceeds the 256 MiB limit")); }
         self.set_type(uri, content_type)?;
@@ -600,6 +597,7 @@ impl PackageData {
         if used.contains(id.as_str()) { return Err(invalid("Relationship Id already exists in this scope")); }
         let uri = rels_uri(&source)?;
         if self.existing(&uri).is_err() {
+            if self.occupied(&uri) { return Err(invalid("OPC part already exists")); }
             self.set_type(&uri, REL_CT)?;
             self.put(&uri, format!(r#"<Relationships xmlns="{REL_NS}"/>"#).into_bytes());
         }
@@ -610,10 +608,9 @@ impl PackageData {
 
     pub fn remove_relationship(&mut self, source_uri: &str, relationship_id: &str) -> Result<()> {
         self.editable()?;
-        let source = self.relationship_source(source_uri)?;
-        let rel = self.relationship(&source, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
-        if source == "/" && is_office_document(&rel.kind) { return Err(invalid("The main officeDocument relationship cannot be removed")); }
-        self.metadata(&rels_uri(&source)?)?.edit(|doc| doc.remove(rel.node_id))
+        let rel = self.relationship(source_uri, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
+        if source_uri == "/" && is_office_document(&rel.kind) { return Err(invalid("The main officeDocument relationship cannot be removed")); }
+        self.metadata(&rels_uri(source_uri)?)?.edit(|doc| doc.remove(rel.node_id))
     }
 
     pub fn set_custom_xml(&mut self, item_id: &str, data: &[u8], schema_uri: Option<&str>) -> Result<String> {
@@ -633,7 +630,7 @@ impl PackageData {
         let properties = format!(r#"<ds:datastoreItem xmlns:ds="{ds}" ds:itemID="{}">{refs}</ds:datastoreItem>"#, escaped(&item_id, true));
         let properties = xml::parse_bytes(properties.as_bytes())?.serialize()?;
         let uris = |n| (format!("/customXml/item{n}.xml"), format!("/customXml/itemProps{n}.xml"));
-        let (item, props) = (1..).map(uris).find(|(item, props)| self.existing(item).is_err() && self.existing(props).is_err()).unwrap();
+        let (item, props) = (1..).map(uris).find(|(item, props)| !self.occupied(item) && !self.occupied(props)).unwrap();
         self.add_part(&item, "application/xml", data)?;
         self.add_part(&props, s(&props_info["ContentType"]), properties.as_bytes())?;
         self.add_relationship(&item, props_rel, &props, "Internal", None)?;

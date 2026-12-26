@@ -78,15 +78,17 @@ def test_tracked_replacement_across_formatted_runs(accept):
     assert root[0].tag == W+'bookmarkStart' and root[-1].tag == W+'bookmarkEnd'
     with pytest.raises(ReferenceError): _ = deletion.text
 
-@pytest.mark.parametrize('start,end,text,kind,accepted', [(1, 1, 'X', 'ins', 'aXbc'), (1, 2, '', 'del', 'ac')])
-def test_insertion_and_deletion(start, end, text, kind, accepted):
+@pytest.mark.parametrize('source,start,end,text,kind,accepted', [
+    ('abc', 1, 1, 'X', 'ins', 'aXbc'), ('abc', 1, 2, '', 'del', 'ac'),
+    ('abc', 1, 1, '\ufffc', 'ins', 'a\ufffcbc'), ('a\ufffcc', 1, 2, '', 'del', 'ac')])
+def test_insertion_and_deletion(source, start, end, text, kind, accepted):
     for accept in (False, True):
-        tree = Tree(e.p(e.r(e.t('abc'))).bytes())
+        tree = Tree(e.p(e.r(e.t(source))).bytes())
         story = Story(tree.root)
         revision, = Revisions(story).replace(story.range(start, end), text, author='Reviewer', date=DATE)
-        assert revision.kind == kind
+        assert revision.kind == kind and revision.text == (text if kind == 'ins' else source[start:end])
         revision.accept() if accept else revision.reject()
-        assert ''.join(e.text or '' for e in ET.fromstring(tree.bytes()).iter(W+'t')) == (accepted if accept else 'abc')
+        assert ''.join(e.text or '' for e in ET.fromstring(tree.bytes()).iter(W+'t')) == (accepted if accept else source)
 
 def test_unsupported_move_revisions_do_not_mutate():
     doc = Document.open(FIXTURES/'reviews/pandoc/track_changes_move.docx')

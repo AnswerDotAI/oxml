@@ -65,3 +65,6 @@ def test_style_creation_collision_and_refusals():
     foreign = other.main.xml.root.children[0](e.p())
     with pytest.raises(ValueError): style.apply(foreign)
     assert doc.bytes() == before and doc.package.read_part('/word/styles.xml') == b'occupied'
+    ordered = styles.add('Ordered', kind='character', run=[e.color(val='FF0000'), e.b()])
+    assert [c.qname[1] for c in ordered.element.child(w.StyleRunProperties).children] == ['b', 'color']
+    assert not doc.validate()['issues']

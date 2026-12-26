@@ -23,3 +23,7 @@ def test_footnotes_create_reference_and_delete():
     assert [n.id for n in doc.footnotes] == [2, 3] and [r.id for r in doc.main.xml.elements(w.FootnoteReference)] == [2]
     reopened = Document.from_bytes(doc.bytes())
     assert 'Second' in reopened.footnotes[2].text and not reopened.validate()['issues']
+    for sep in list(reopened.part('FootnotesPart').xml.elements(w.Footnote))[:2]: sep.delete()
+    no_sep = Document.from_bytes(reopened.bytes())
+    before = no_sep.bytes()
+    assert [n.id for n in no_sep.footnotes] == [2, 3] and no_sep.footnotes[2].id == 2 and no_sep.bytes() == before

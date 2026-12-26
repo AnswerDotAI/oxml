@@ -62,7 +62,7 @@ def test_invalid_alternate_content(content, location):
 # McValidationTest.cs: CompatibilityRuleAttributesValidationTest.
 @pytest.mark.parametrize('directive, invalid', [
     ('Ignorable', 'x undefined'), ('PreserveElements', 'undefined:*'), ('PreserveAttributes', 'undefined:id'),
-    ('ProcessContent', 'undefined:span'), ('PreserveElements', 'w14:*'), ('ProcessContent', 'w14:span')])
+    ('ProcessContent', 'undefined:span'), ('PreserveElements', 'w14:*'), ('ProcessContent', 'w14:span'), ('ProcessContent', 'x:'), ('ProcessContent', 'x:1bad')])
 def test_invalid_compatibility_directive(directive, invalid):
     tree = paragraph('<w:r/>', 'mc:Ignorable="x" mc:PreserveElements=" x:* " mc:PreserveAttributes="x:id" mc:ProcessContent="x:span"')
     assert not tree.validate()['issues']
@@ -76,6 +76,8 @@ def test_process_content_disallows_xml_space():
     assert not tree.validate()['issues']
     tree.root.set_attribute('http://www.w3.org/XML/1998/namespace', 'space', 'preserve')
     assert any(e['node'] == tree.root.node_id for e in tree.validate()['issues'])
+    tree.root.set_attribute(MC, 'ProcessContent', '   ')
+    assert not tree.validate()['issues']
 
 
 # McValidationTest.cs: CompatibilityRuleAttributesValidationTest, non-ignorable unknown attribute.
@@ -110,6 +112,9 @@ def test_process_content_validates_children_without_removing_wrapper(name):
     original = tree.bytes()
     assert any(e['node'] == bold.node_id for e in tree.validate()['issues'])
     assert tree.bytes() == original
+    wrapper = next(e for e in tree.elements() if e.raw['qname'] == ('urn:unknown', 'span'))
+    wrapper.set_attribute(MC, 'Ignorable', 'undefined')
+    assert any(i['node'] == wrapper.node_id and i['rule_id'] == 'mc-Ignorable' for i in tree.validate()['issues'])
 
 
 # CompatibilityRuleAttributesValidator.cs checks bound prefixes, not namespace support (explicit SDK TODO).

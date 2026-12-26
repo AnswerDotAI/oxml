@@ -152,24 +152,23 @@ def _check_references(typ, obj, types, simple):
             if (kind := validator.get('Type')) and kind not in simple: unknown(typ['source'], 'unknown_validator_simple_type', kind)
 
 def _types(schemas, typed_ns, typed, simple):
-    raw, types, local, classes = {}, {}, {}, {}
+    types, local, classes = {}, {}, {}
     for path, schema in schemas.items():
         for i, obj in enumerate(schema.get('Types', [])):
             name = obj['Name']
             location = dict(path=path, pointer=f'/Types/{i}')
-            if name in raw and raw[name]!=obj: unknown(location, 'conflicting_contextual_type', name)
-            raw[name] = obj
+            if name in types and types[name]['raw']!=obj: unknown(location, 'conflicting_contextual_type', name)
             local[path, obj.get('ClassName')] = name
             tag, qname = name.split('/', 1)
             ns = typed_ns.get((qname or tag).partition(':')[0])
             cls = typed.get(name, {}).get('ClassName', obj.get('ClassName'))
             classes[ns, cls] = name
-            types[name] = dict(class_name=cls, namespace=ns, qname=qname, source=location,
+            types[name] = dict(raw=obj, class_name=cls, namespace=ns, qname=qname, source=location,
                 is_abstract=obj.get('IsAbstract', False), version=obj.get('Version', 'Office2007'), validators=obj.get('Validators', []))
 
     order = TopologicalSorter()
     for name, typ in types.items():
-        base = raw[name].get('BaseClass')
+        base = typ['raw'].get('BaseClass')
         key = tuple(base.rsplit('.', 1)) if base and '.' in base else (typ['namespace'], base)
         parent = local.get((typ['source']['path'], base)) or classes.get(key)
         typ.update(base=parent, unresolved_base=base if not parent and base not in ENGINE_BASES else None)
@@ -177,8 +176,9 @@ def _types(schemas, typed_ns, typed, simple):
         else: order.add(name)
     for name in order.static_order():
         typ = types[name]
-        _inherit(typ, raw[name], types.get(typ['base'], {}))
-        _check_references(typ, raw[name], types, simple)
+        obj = typ.pop('raw')
+        _inherit(typ, obj, types.get(typ['base'], {}))
+        _check_references(typ, obj, types, simple)
     return types
 
 def _comment_types(types):

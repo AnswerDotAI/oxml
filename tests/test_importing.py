@@ -95,6 +95,10 @@ def test_header_images_and_footer_hyperlinks_resolve_in_their_actual_part_scopes
     old_ids = {e.get('id') for e in ET.fromstring(before['word/header1.xml']).iter(WP+'docPr')}
     new_ids = [next(xml(p).iter(WP+'docPr')).get('id') for p in copied]
     assert len(set(new_ids)) == 2 and not old_ids.intersection(new_ids)
+    added = ET.fromstring(destination.main.add_image(before['word/media/image1.jpeg'])._tree.bytes()).find('.//'+WP+'docPr').get('id')
+    assert added not in old_ids and added not in set(new_ids)
+    again, = import_content(source, [paragraph], destination, body(destination))
+    assert next(xml(again).iter(WP+'docPr')).get('id') != added
     footer_source = Document.open(FIXTURES/'crosspart/footer-contain-hyperlink.docx')
     footer = footer_source.package.part('/word/footer1.xml').xml
     target_header = destination.package.part('/word/header1.xml').xml.root

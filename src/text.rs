@@ -76,17 +76,18 @@ pub fn unsafe_content(doc: &Document, id: usize) -> bool {
         _ => doc.node(id).is_ok_and(|n| n.children.iter().any(|&id| unsafe_content(doc, id)))
     }
 }
-pub fn token(doc: &Document, id: usize) -> Result<String> {
+/// Static projection of a run child, or `None` for `<w:t>`/`<w:delText>` whose text is read from the node.
+fn static_token(doc: &Document, id: usize) -> Result<Option<&'static str>> {
     let node = doc.node(id)?;
-    let Some(e) = node.element() else {
-        return Ok(if matches!(&node.kind, NodeKind::Text(s) if !s.trim().is_empty()) { OPAQUE.into() } else { String::new() });
-    };
+    let Some(e) = node.element() else { return Ok(Some(if matches!(&node.kind, NodeKind::Text(s) if !s.trim().is_empty()) { OPAQUE } else { "" })); };
     Ok(match name(doc, id) {
         Some("rPr" | "annotationRef" | "commentReference" | "footnoteRef" | "endnoteRef" | "footnoteReference" | "endnoteReference" | "fldChar" | "instrText"
-            | "delInstrText" | "lastRenderedPageBreak",) => String::new(), Some("t" | "delText") => doc.text(id)?, Some("tab") => "\t".into(),
-        Some("br" | "cr") if e.attribute(W, "type").unwrap_or("textWrapping") == "textWrapping" => "\u{b}".into(), _ => OPAQUE.into()
+            | "delInstrText" | "lastRenderedPageBreak",) => Some(""), Some("t" | "delText") => None, Some("tab") => Some("\t"),
+        Some("br" | "cr") if e.attribute(W, "type").unwrap_or("textWrapping") == "textWrapping" => Some("\u{b}"), _ => Some(OPAQUE)
     })
 }
+pub(crate) fn is_opaque_run_item(doc: &Document, id: usize) -> Result<bool> { Ok(static_token(doc, id)? == Some(OPAQUE)) }
+pub fn token(doc: &Document, id: usize) -> Result<String> { match static_token(doc, id)? { Some(s) => Ok(s.into()), None => doc.text(id) } }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum View { Current, Original }
 impl View {
@@ -140,10 +141,10 @@ impl Projection {
         }
     }
 }
-/// Projects a paragraph's nodes in order, noting where it reaches the node `seek`.
-struct Projector<'a> { doc: &'a Document, view: View, seek: Option<usize>, found: Option<usize>, out: Projection }
+/// Projects a paragraph's nodes in order, noting where it reaches each node in `seek`.
+struct Projector<'a> { doc: &'a Document, view: View, seek: &'a [usize], found: [Option<usize>; 2], out: Projection }
 impl Projector<'_> {
-    fn reach(&mut self, id: usize) { if self.seek == Some(id) { self.found = Some(self.out.len); } }
+    fn reach(&mut self, id: usize) { for (i, &target) in self.seek.iter().enumerate() { if target == id { self.found[i] = Some(self.out.len); } } }
     fn children(&mut self, parent: usize, visible: bool) -> Result<()> { self.doc.node(parent)?.children.iter().try_for_each(|&id| self.node(id, visible)) }
     fn node(&mut self, id: usize, visible: bool) -> Result<()> {
         self.reach(id);
@@ -181,24 +182,30 @@ impl Projector<'_> {
     }
     fn run_item(&mut self, run: usize, item: usize) -> Result<()> {
         let (doc, out) = (self.doc, &mut self.out);
-        let (local, value, at) = (name(doc, item), token(doc, item)?, out.len);
-        if matches!(local, Some("t" | "delText")) {
-            if !doc.only_text(item)? { out.block(at, at + value.chars().count().max(1), false); }
-        } else if value == OPAQUE { out.block(at, at + 1, false); }
-        if matches!(doc.node(item)?.kind, NodeKind::Comment(_) | NodeKind::Pi { .. }) || matches!(local, Some("annotationRef" | "footnoteRef" | "endnoteRef")) {
-            out.block(at, at, false);
+        let (local, at) = (name(doc, item), out.len);
+        match static_token(doc, item)? {
+            None => {
+                let value = doc.text(item)?;
+                if !doc.only_text(item)? { out.block(at, at + value.chars().count().max(1), false); }
+                out.push(&value);
+            }
+            Some(value) => {
+                if value == OPAQUE { out.block(at, at + 1, false); }
+                if matches!(doc.node(item)?.kind, NodeKind::Comment(_) | NodeKind::Pi { .. })
+                    || matches!(local, Some("annotationRef" | "footnoteRef" | "endnoteRef")) { out.block(at, at, false); }
+                match local {
+                    Some("fldChar") => out.field_marker(run, doc.attribute(item, W, "fldCharType").unwrap_or("")),
+                    Some("instrText" | "delInstrText") => { if let Some(field) = out.open.last_mut() { field.instruction.push_str(&doc.text(item)?); } } _ => ()
+                }
+                out.push(value);
+            }
         }
-        match local {
-            Some("fldChar") => out.field_marker(run, doc.attribute(item, W, "fldCharType").unwrap_or("")),
-            Some("instrText" | "delInstrText") => { if let Some(field) = out.open.last_mut() { field.instruction.push_str(&doc.text(item)?); } } _ => ()
-        }
-        out.push(&value);
         Ok(())
     }
 }
-/// The projection of `element`'s content, and the position of the node `seek` in it.
-fn project(doc: &Document, element: usize, view: View, seek: Option<usize>) -> Result<(Projection, Option<usize>)> {
-    let mut projector = Projector { doc, view, seek, found: None, out: Projection::default() };
+/// The projection of `element`'s content, and the position of each node in `seek` within it.
+fn project(doc: &Document, element: usize, view: View, seek: &[usize]) -> Result<(Projection, [Option<usize>; 2])> {
+    let mut projector = Projector { doc, view, seek, found: [None; 2], out: Projection::default() };
     for &id in &doc.node(element)?.children {
         let start = projector.out.len;
         projector.node(id, true)?;
@@ -209,7 +216,7 @@ fn project(doc: &Document, element: usize, view: View, seek: Option<usize>) -> R
     for field in std::mem::take(&mut result.open) { result.block(field.start, result.len, false); }
     Ok((result, projector.found))
 }
-pub fn paragraph(doc: &Document, element: usize, view: View) -> Result<Projection> { Ok(project(doc, element, view, None)?.0) }
+pub fn paragraph(doc: &Document, element: usize, view: View) -> Result<Projection> { Ok(project(doc, element, view, &[])?.0) }
 pub fn marks(doc: &Document, paragraph: usize) -> Vec<usize> {
     child(doc, paragraph, "pPr").and_then(|p| child(doc, p, "rPr"))
         .map(|p| doc.live(p).children.iter().copied().filter(|&id| matches!(name(doc, id), Some("ins" | "del"))).collect()).unwrap_or_default()
@@ -222,7 +229,7 @@ pub fn adjacent(doc: &Document, first: usize, second: usize) -> Result<bool> {
 }
 #[derive(Debug)]
 pub struct Row { pub paragraph: Option<usize>, pub position: usize, pub projection: Projection }
-pub fn paragraphs(doc: &Document, root: usize, view: View) -> Result<Vec<Row>> {
+fn paragraphs_seeking(doc: &Document, root: usize, view: View, seek: &[usize]) -> Result<(Vec<Row>, [Option<usize>; 2])> {
     fn walk(doc: &Document, id: usize, adjacent: bool, out: &mut Vec<(Option<usize>, bool)>) -> Result<()> {
         if name(doc, id) == Some("p") { out.push((Some(id), adjacent)); return Ok(()); }
         let mut previous = None;
@@ -239,6 +246,7 @@ pub fn paragraphs(doc: &Document, root: usize, view: View) -> Result<Vec<Row>> {
     let mut physical = Vec::new();
     walk(doc, root, false, &mut physical)?;
     let mut result: Vec<Row> = Vec::new();
+    let mut found = [None; 2];
     let mut position = 0;
     for (id, adjacent) in physical {
         if let Some(previous) = result.last() {
@@ -246,21 +254,23 @@ pub fn paragraphs(doc: &Document, root: usize, view: View) -> Result<Vec<Row>> {
             let hidden = adjacent && marks.len() == 1 && !view.includes(name(doc, marks[0]).unwrap());
             if !hidden { position += 1; }
         }
-        let projection = match id {
-            Some(id) => paragraph(doc, id, view)?,
+        let (projection, hits) = match id {
+            Some(id) => project(doc, id, view, seek)?,
             None => {
                 let mut projection = Projection::default();
                 projection.push(OPAQUE);
                 projection.block(0, 1, false);
-                projection
+                (projection, [None; 2])
             }
         };
+        for (slot, hit) in found.iter_mut().zip(hits) { if let Some(offset) = hit { *slot = Some(position + offset); } }
         let len = projection.len;
         result.push(Row { paragraph: id, position, projection });
         position += len;
     }
-    Ok(result)
+    Ok((result, found))
 }
+pub fn paragraphs(doc: &Document, root: usize, view: View) -> Result<Vec<Row>> { Ok(paragraphs_seeking(doc, root, view, &[])?.0) }
 fn projected_text(rows: &[Row]) -> String {
     let mut result = String::new();
     let mut end = 0;
@@ -583,22 +593,15 @@ impl Story {
         Ok(Self { xml, element, view })
     }
     pub fn text_native(&self) -> Result<String> { Ok(projected_text(&paragraphs(&*self.xml.read()?, self.element, self.view)?)) }
-    pub fn range_native(&self, start: usize, end: usize) -> Result<Range> {
-        let revision = self.xml.revision();
+    pub(crate) fn marker_range(&self, start_id: usize, end_id: usize) -> Result<Range> {
         let doc = self.xml.read()?;
-        let rows = paragraphs(&doc, self.element, self.view)?;
-        let length = rows.last().map(|r| r.position + r.projection.len).unwrap_or(0);
-        if start > end || end > length { return Err(invalid("Range positions are outside the story")); }
-        Ok(Range { story: self.clone(), start, end, revision })
-    }
-    pub fn position_native(&self, marker_id: usize) -> Result<usize> {
-        let doc = self.xml.read()?;
-        if !name(&doc, marker_id).is_some_and(marker) { return Err(invalid("Expected a zero-width Word marker in this story")); }
-        let outside = || invalid("Marker is outside the projected story");
-        let ancestors = std::iter::successors(Some(marker_id), |&id| doc.live(id).parent).collect::<Vec<_>>();
-        let holds = |row: &Row| row.paragraph.is_some_and(|id| ancestors.contains(&id));
-        let row = paragraphs(&doc, self.element, self.view)?.into_iter().find(holds).ok_or_else(outside)?;
-        Ok(row.position + project(&doc, row.paragraph.unwrap(), self.view, Some(marker_id))?.1.ok_or_else(outside)?)
+        if !name(&doc, start_id).is_some_and(marker) || !name(&doc, end_id).is_some_and(marker) {
+            return Err(invalid("Expected a zero-width Word marker in this story"));
+        }
+        let (_, found) = paragraphs_seeking(&doc, self.element, self.view, &[start_id, end_id])?;
+        let (Some(start), Some(end)) = (found[0], found[1]) else { return Err(invalid("Marker is outside the projected story")); };
+        if start > end { return Err(invalid("Range positions are outside the story")); }
+        Ok(Range { story: self.clone(), start, end, revision: doc.revision() })
     }
 }
 #[pymethods]
@@ -614,31 +617,43 @@ impl Story {
     fn view(&self) -> &'static str { self.view.label() }
     #[getter]
     fn text(&self, py: Python<'_>) -> Result<String> { py.detach(|| self.text_native()) }
-    fn range(&self, start: usize, end: usize) -> Result<Range> { self.range_native(start, end) }
+    pub fn range(&self, start: usize, end: usize) -> Result<Range> {
+        let doc = self.xml.read()?;
+        if start > end { return Err(invalid("Range positions are outside the story")); }
+        let rows = paragraphs(&doc, self.element, self.view)?;
+        let length = rows.last().map(|r| r.position + r.projection.len).unwrap_or(0);
+        if end > length { return Err(invalid("Range positions are outside the story")); }
+        Ok(Range { story: self.clone(), start, end, revision: doc.revision() })
+    }
     #[pyo3(signature=(literal, start=0))]
     fn find(&self, py: Python<'_>, literal: &str, start: isize) -> Result<Option<Range>> {
         if literal.is_empty() { return Err(invalid("find requires a nonempty literal string")); }
         py.detach(|| {
-            let text = self.text_native()?;
+            let (text, revision) = { let doc = self.xml.read()?; (projected_text(&paragraphs(&doc, self.element, self.view)?), doc.revision()) };
             let length = text.chars().count();
             let start = if start < 0 { length.saturating_sub(start.unsigned_abs()) } else { start as usize };
             if start > length { return Ok(None); }
             let byte = text.char_indices().nth(start).map(|(i, _)| i).unwrap_or(text.len());
             Ok(text[byte..].find(literal).map(|offset| {
                 let start = start + text[byte..byte + offset].chars().count();
-                Range { story: self.clone(), start, end: start + literal.chars().count(), revision: self.xml.revision() }
+                Range { story: self.clone(), start, end: start + literal.chars().count(), revision }
             }))
         })
     }
-    fn position(&self, marker_id: usize) -> Result<usize> { self.position_native(marker_id) }
+    pub fn position(&self, marker_id: usize) -> Result<usize> {
+        let doc = self.xml.read()?;
+        if !name(&doc, marker_id).is_some_and(marker) { return Err(invalid("Expected a zero-width Word marker in this story")); }
+        paragraphs_seeking(&doc, self.element, self.view, &[marker_id])?.1[0].ok_or_else(|| invalid("Marker is outside the projected story"))
+    }
 }
 #[pyclass(name = "NativeRange", module = "oxml._core", from_py_object)]
 #[derive(Clone)]
 pub struct Range { pub story: Story, pub start: usize, pub end: usize, pub revision: u64 }
 impl Range {
     pub fn check(&self) -> Result<()> {
-        self.story.xml.read()?.node(self.story.element)?;
-        if self.revision != self.story.xml.revision() { return Err(Error::Stale("Text range is stale; find or select it again".into())); }
+        let doc = self.story.xml.read()?;
+        doc.node(self.story.element)?;
+        if self.revision != doc.revision() { return Err(Error::Stale("Text range is stale; find or select it again".into())); }
         Ok(())
     }
     pub fn editable(&self) -> Result<()> {
@@ -693,7 +708,7 @@ impl Range {
 #[pymethods]
 impl Range {
     #[new]
-    fn new(story: Story, start: usize, end: usize) -> Result<Self> { story.range_native(start, end) }
+    fn new(story: Story, start: usize, end: usize) -> Result<Self> { story.range(start, end) }
     #[getter]
     fn story(&self) -> Story { self.story.clone() }
     #[getter]

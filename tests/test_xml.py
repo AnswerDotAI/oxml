@@ -118,6 +118,10 @@ def test_named_edits_and_ordered_text_comment_pi_nodes():
     xml.move_node(tail, t, 0)
     assert xml.children(t) == [tail, txt, comment, pi]
     xml.move_node(tail, t, 4)
+    before, rev = xml.bytes(), xml.revision
+    xml.remove_attribute(t, 'new', 'a')
+    xml.set_attribute(t, '', 'a', 'unqualified')
+    assert xml.revision == rev and xml.bytes() == before
     assert xml.children(t) == [txt, comment, pi, tail]
 
 
@@ -131,7 +135,8 @@ def test_refused_edits_are_atomic():
              lambda: xml.declare_namespace(root, '', 'changed'), lambda: xml.insert_xml(a, 0, b'<broken>'),
              lambda: xml.replace_node(c, b'<p:unbound/>'), lambda: xml.replace_node(root, b'<a/><b/>'),
              lambda: xml.insert_comment(a, 0, 'bad--comment'), lambda: xml.insert_pi(a, 0, 'xml', 'data'),
-             lambda: xml.insert_pi(a, 0, 'p', 'bad?>'), lambda: xml.replace(b'<broken>')]
+             lambda: xml.insert_pi(a, 0, 'p', 'bad?>'), lambda: xml.insert_pi(a, 0, 'a:b', 'data'),
+             lambda: xml.replace_node(root, b'<r/><![CDATA[   ]]>'), lambda: xml.replace_node(root, b'<r/>&#x20;'), lambda: xml.replace(b'<broken>')]
     for edit in edits:
         with pytest.raises(ValueError): edit()
         assert xml.bytes() == original and xml.revision == 0 and elements(xml) == [root, a, c, b]
@@ -166,7 +171,7 @@ def test_named_edits_cannot_rebind_opaque_prefixes():
     b'<r>\x00</r>', b'<r>&#0;</r>', b'<r>&#xD800;</r>', b'<r>&#1114112;</r>', b'<r a="&#xDFFF;"/>', b'<r>&dangling</r>',
     b'<r><!--bad--comment--></r>', b'<r><!--bad---></r>', b'<r>&undefined;</r>', b'<!DOCTYPE r><r/>',
     b'<!DOCTYPE r SYSTEM "https://example.invalid/external"><r/>', b'<!DOCTYPE r [<!ENTITY e "value">]><r>&e;</r>',
-    b'<?XML data?><r/>', b'<r><?p?data?></r>', b'<?xml\x0bversion="1.0"?><r/>', b'<?xml version="1.1"?><r/>',
+    b'<?XML data?><r/>', b'<r><?a:b data?></r>', b'<r><?p?data?></r>', b'<?xml\x0bversion="1.0"?><r/>', b'<?xml version="1.1"?><r/>',
     b'<?xml versionfoo="1.0"?><r/>', b'<?xml version="1.0" standalone="perhaps"?><r/>', b' <?xml version="1.0"?><r/>',
     b'<?xml version="1.0" version="1.0"?><r/>', b'<?xml version="1.0" encoding="UTF-16"?><r/>',
     b'<?xml version="1.0" encoding="latin1"?><r/>', b'\xff\xfe<', b'\xff\xfe\x00\xd8', b'<r>\xff</r>',

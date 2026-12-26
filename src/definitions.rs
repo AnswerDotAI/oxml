@@ -167,10 +167,7 @@ pub fn style_add(
         }
     }
     let xml = match existing { Some(xml) => xml, None => part_xml(package, "StyleDefinitionsPart", true)?.unwrap() };
-    let node_id = xml.edit(|doc| {
-        let position = schema::insertion_position(doc, doc.root, W, "style")?;
-        text::attach(doc, doc.root, position, &source)
-    })?;
+    let node_id = xml.edit(|doc| doc.attach_document(doc.root, &source, None))?;
     Ok(Style { package: package.clone(), xml, node_id })
 }
 

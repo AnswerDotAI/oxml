@@ -1,6 +1,5 @@
 //! Inline picture markup, image sniffing and the owning part's image relationship.
-use crate::{error::{invalid, Result}, package::PackageData, package_schema::story_nodes, text::R, xml::{self, Xml}};
-use std::collections::HashSet;
+use crate::{error::{invalid, Result}, package::PackageData, package_schema::story_parts, text::R, xml::{self, Xml}};
 
 pub(crate) const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 const DRAWING: &[u8] = br#"<w:drawing xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -29,32 +28,42 @@ fn dpi(value: u32) -> u32 { if value == 0 { 96 } else { value } }
 /// PNG, JPEG or GIF header facts; 96 dpi stands in when the file states no resolution.
 pub fn sniff(data: &[u8]) -> Option<Sniffed> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if data.get(12..16) != Some(b"IHDR") { return None; }
         let (width, height, mut dpi_x, mut dpi_y) = (be32(data, 16)?, be32(data, 20)?, 96, 96);
-        let mut i = 8;
+        let mut i = 8usize;
         while let (Some(len), Some(kind)) = (be32(data, i), data.get(i + 4..i + 8)) {
             if kind == b"pHYs" {
-                if data.get(i + 16) == Some(&1) {
+                if len == 9 && data.get(i + 16) == Some(&1) {
                     dpi_x = dpi((be32(data, i + 8)? as f64 * 0.0254).round() as u32);
                     dpi_y = dpi((be32(data, i + 12)? as f64 * 0.0254).round() as u32);
                 }
                 break;
             }
-            i += len as usize + 12;
+            if matches!(kind, b"IDAT" | b"IEND") { break; }
+            let Some(next) = (len as usize).checked_add(12).and_then(|step| i.checked_add(step)) else { break; };
+            i = next;
         }
         return Some(Sniffed { width, height, dpi_x, dpi_y, content_type: "image/png" });
     }
     if data.starts_with(b"\xff\xd8") {
         let (mut dpi_x, mut dpi_y, mut i) = (96, 96, 2);
         while data.get(i) == Some(&0xFF) {
-            let (marker, len) = (*data.get(i + 1)?, be16(data, i + 2)? as usize);
-            if marker == 0xE0 && data.get(i + 4..i + 9) == Some(b"JFIF\0") {
-                let (units, xd, yd) = (*data.get(i + 11)?, be16(data, i + 12)?, be16(data, i + 14)?);
+            while data.get(i) == Some(&0xFF) { i += 1; }
+            let marker = *data.get(i)?;
+            i += 1;
+            if matches!(marker, 0x00 | 0xD9 | 0xDA) { break; }
+            if matches!(marker, 0x01 | 0xD0..=0xD8) { continue; }
+            let len = be16(data, i)? as usize;
+            if len < 2 || i.checked_add(len).is_none_or(|end| end > data.len()) { return None; }
+            if marker == 0xE0 && len >= 14 && data.get(i + 2..i + 7) == Some(b"JFIF\0") {
+                let (units, xd, yd) = (*data.get(i + 9)?, be16(data, i + 10)?, be16(data, i + 12)?);
                 if units == 1 { (dpi_x, dpi_y) = (dpi(xd), dpi(yd)); }
                 if units == 2 { (dpi_x, dpi_y) = (dpi((xd as f64 * 2.54).round() as u32), dpi((yd as f64 * 2.54).round() as u32)); }
             } else if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
-                return Some(Sniffed { width: be16(data, i + 7)?, height: be16(data, i + 5)?, dpi_x, dpi_y, content_type: "image/jpeg" });
+                if len < 7 { return None; }
+                return Some(Sniffed { width: be16(data, i + 5)?, height: be16(data, i + 3)?, dpi_x, dpi_y, content_type: "image/jpeg" });
             }
-            i += 2 + len;
+            i += len;
         }
         return None;
     }
@@ -70,9 +79,7 @@ fn emu(pixels: u32, dpi: u32) -> i64 { (pixels as i64 * 914400 + dpi as i64 / 2)
 fn next_drawing_id(package: &mut PackageData) -> Result<u32> {
     if package.next_drawing_id == 0 {
         let mut max = 0;
-        let uris: HashSet<String> = story_nodes(package)?.into_iter().map(|(uri, _)| uri).collect();
-        for uri in uris {
-            let xml = package.load_xml(&uri)?;
+        for xml in story_parts(package)? {
             let doc = xml.read()?;
             for id in doc.element_ids() {
                 let element = doc.element(id)?;

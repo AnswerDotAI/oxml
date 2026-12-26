@@ -28,15 +28,15 @@ fn name_start(c: char) -> bool {
         '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}' |
         '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
 }
-fn valid_name(value: &str, colon: bool) -> bool {
+pub(crate) fn is_local(value: &str) -> bool {
     let mut chars = value.chars();
-    chars.next().is_some_and(|c| name_start(c) || colon && c == ':')
-        && chars.all(|c| name_start(c) || colon && c == ':' || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}'))
+    chars.next().is_some_and(name_start)
+        && chars.all(|c| name_start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}'))
 }
-pub(crate) fn check_local(value: &str) -> Result<()> {
-    if !valid_name(value, false) { return Err(invalid(format!("Invalid XML local name {value:?}"))); }
-    Ok(())
+pub(crate) fn is_qname(value: &str) -> bool {
+    if let Some((prefix, local)) = value.split_once(':') { is_local(prefix) && is_local(local) } else { is_local(value) }
 }
+pub(crate) fn check_local(value: &str) -> Result<()> { if !is_local(value) { return Err(invalid(format!("Invalid XML local name {value:?}"))); } Ok(()) }
 /// Prefix bindings in scope. An element that declares none shares its parent's list.
 pub type Namespaces = Arc<Vec<(String, String)>>;
 fn base_namespaces() -> Namespaces { vec![("".into(), "".into()), ("xml".into(), XML_NS.into())].into() }
@@ -199,6 +199,9 @@ impl Document {
         let e = self.element(id)?;
         let found = e.attributes.iter().position(|a| a.name.expanded() == (uri, local));
         let name = match found { Some(i) if prefix.is_none() => e.attributes[i].name.clone(), _ => e.edit_name(uri, local, prefix, true)? };
+        if found.is_some_and(|i| {
+            e.attributes[i].name.prefix == name.prefix && e.attributes[i].value == value && (name.prefix.is_empty() || e.namespace(&name.prefix) == Some(uri))
+        }) { return Ok(()); }
         if !name.prefix.is_empty() { self.bind(id, &name.prefix, uri)?; }
         let attributes = &mut self.element_mut(id)?.attributes;
         let attribute = Attribute { name, value: value.into() };
@@ -206,6 +209,7 @@ impl Document {
         Ok(())
     }
     pub fn remove_attribute(&mut self, id: usize, uri: &str, local: &str) -> Result<()> {
+        if self.element(id)?.attribute(uri, local).is_none() { return Ok(()); }
         self.element_mut(id)?.attributes.retain(|a| a.name.expanded() != (uri, local));
         Ok(())
     }
@@ -283,8 +287,8 @@ impl Document {
     }
     /// Parse `data` where `parent` is in scope and insert its nodes at `index`, in place of `replacing`.
     fn insert_fragment(&mut self, parent: Option<usize>, index: usize, data: &[u8], replacing: Option<usize>) -> Result<Vec<usize>> {
-        let namespaces = match parent { Some(id) => self.element(id)?.namespaces.clone(), None => base_namespaces() };
-        let source = parse_encoded(&decode(data, MAX_BYTES)?.0, "UTF-8", MAX_DEPTH, Some(namespaces))?;
+        let context = parent.map(|id| self.element(id).map(|e| e.namespaces.clone())).transpose()?;
+        let source = parse_encoded(&decode(data, MAX_BYTES)?.0, "UTF-8", MAX_DEPTH, true, context)?;
         if parent.is_none() {
             // Only a replacement reaches the document level, where one element must remain.
             if source.elements(&source.children).count() != usize::from(replacing == Some(self.root)) {
@@ -579,7 +583,8 @@ fn declaration(event: &BytesDecl<'_>, encoding: &str) -> Result<Declaration> {
 }
 fn check_pi(target: &str, value: &str) -> Result<()> {
     check_value(value)?;
-    if !valid_name(target, true) || target.eq_ignore_ascii_case("xml") { return Err(invalid("Invalid or reserved XML processing-instruction target")); }
+    if target.len() > MAX_BYTES { return Err(invalid("XML exceeds the 32 MiB limit")); }
+    if !is_local(target) || target.eq_ignore_ascii_case("xml") { return Err(invalid("Invalid or reserved XML processing-instruction target")); }
     if value.contains("?>") { return Err(invalid("Processing instruction contains '?>'")); }
     Ok(())
 }
@@ -588,20 +593,20 @@ fn check_comment(value: &str) -> Result<()> {
     if value.contains("--") || value.ends_with('-') { return Err(invalid("Invalid XML comment")); }
     Ok(())
 }
-/// Parse a document, or a sequence of nodes when `context` supplies the bindings in scope around them.
-fn parse_encoded(source: &str, encoding: &str, max_depth: usize, context: Option<Namespaces>) -> Result<Document> {
+/// Parse a document, or a sequence of nodes when `fragment` is true; `context` supplies the enclosing element's bindings.
+fn parse_encoded(source: &str, encoding: &str, max_depth: usize, fragment: bool, context: Option<Namespaces>) -> Result<Document> {
     let mut reader = Reader::from_str(source);
     reader.config_mut().check_comments = true;
     let mut doc = Document { nodes: Vec::new(), root: 0, children: Vec::new(), declaration: None, mutation: 0 };
     let mut stack = Vec::new();
     let mut context_bytes = 0;
-    let fragment = context.is_some();
+    let in_element = context.is_some();
     let context = context.unwrap_or_else(base_namespaces);
     loop {
         let at = reader.buffer_position();
         let event = reader.read_event().map_err(invalid)?;
         let parent = stack.last().copied();
-        if parent.is_none() && !fragment && matches!(event, Event::CData(_) | Event::GeneralRef(_)) {
+        if parent.is_none() && !in_element && matches!(event, Event::CData(_) | Event::GeneralRef(_)) {
             return Err(invalid("Character data outside the document element"));
         }
         match event {
@@ -664,7 +669,7 @@ fn decode(data: &[u8], max_bytes: usize) -> Result<(String, String)> {
 pub(crate) fn parse_bytes(data: &[u8]) -> Result<Document> { parse_bytes_limited(data, MAX_BYTES, MAX_DEPTH) }
 fn parse_bytes_limited(data: &[u8], max_bytes: usize, max_depth: usize) -> Result<Document> {
     let (source, encoding) = decode(data, max_bytes)?;
-    parse_encoded(&source, &encoding, max_depth, None)
+    parse_encoded(&source, &encoding, max_depth, false, None)
 }
 
 struct XmlState { document: Document, cached_bytes: Option<Vec<u8>>, revision: u64, live: bool, read_only: bool }
@@ -674,6 +679,7 @@ struct XmlState { document: Document, cached_bytes: Option<Vec<u8>>, revision: u
 #[pyclass(module = "oxml._core", from_py_object)]
 pub struct Xml { state: Arc<RwLock<XmlState>> }
 pub struct XmlRead<'a>(RwLockReadGuard<'a, XmlState>);
+impl XmlRead<'_> { pub fn revision(&self) -> u64 { self.0.revision } }
 impl Deref for XmlRead<'_> {
     type Target = Document;
     fn deref(&self) -> &Document { &self.0.document }
@@ -734,10 +740,6 @@ impl Xml {
     pub fn same_state(&self, other: &Xml) -> bool { Arc::ptr_eq(&self.state, &other.state) }
     fn bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &py.detach(|| self.to_bytes())?)) }
     fn subtree_bytes<'py>(&self, py: Python<'py>, id: usize) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &py.detach(|| self.subtree(id))?)) }
-    #[staticmethod]
-    pub fn check_qname(name: &str) -> Result<()> {
-        if let Some((prefix, local)) = name.split_once(':') { check_local(prefix)?; check_local(local) } else { check_local(name) }
-    }
     pub fn document_text(&self) -> Result<String> { self.read()?.serialize() }
     pub fn node(&self, id: usize) -> Result<String> { Ok(self.read()?.row(id)?.to_string()) }
     pub fn is_element(&self, id: usize) -> Result<bool> { Ok(self.read()?.node(id)?.element().is_some()) }

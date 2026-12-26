@@ -1,7 +1,7 @@
 //! Selected subtree import with per-operation dependency and identifier maps.
 use crate::{
     definitions::{children, find_id, set_word_attribute, word_attribute}, error::{invalid, unsupported, Result}, images::WP,
-    package::{Package, PackageData, Relationship}, package_schema::{declared, story_nodes}, schema::{insertion_position, MC},
+    package::{Package, PackageData, Relationship}, package_schema::{declared, story_parts}, schema::{insertion_position, MC},
     text::{self, unique_child, R, W, W14}, xml::{Attribute, Document, Element, Xml}
 };
 use pyo3::prelude::*;
@@ -70,11 +70,13 @@ fn identifiers(e: &Element) -> impl Iterator<Item = (&'static Identifier, &str)>
 /// Names and identifiers already taken in the destination.
 #[derive(Default)]
 struct Used {
-    style_ids: HashSet<String>, style_names: HashSet<String>, bookmark_names: HashSet<String>, parts: HashSet<String>, ids: HashMap<&'static str, HashSet<i64>>
+    style_ids: HashSet<String>, style_names: HashSet<String>, bookmark_names: HashSet<String>, parts: HashSet<String>, ids: HashMap<&'static str, HashSet<i64>>,
+    min_drawing: i64
 }
 impl Used {
     fn new(destination: &mut PackageData) -> Result<Self> {
-        let mut used = Self { parts: destination.part_names().into_iter().map(|name| name.to_lowercase()).collect(), ..Default::default() };
+        let mut used = Self { parts: destination.part_names().into_iter().map(|name| name.to_lowercase()).collect(),
+            min_drawing: i64::from(destination.next_drawing_id).max(1), ..Default::default() };
         if let Some((_, xml)) = declared(destination, STYLES, false)? {
             let doc = xml.read()?;
             for id in children(&doc, doc.root, "style")? {
@@ -82,14 +84,11 @@ impl Used {
                 used.style_names.extend(unique_child(&doc, id, "name")?.and_then(|id| word_attribute(&doc, id, "val")).map(str::to_owned));
             }
         }
-        let mut roots = story_nodes(destination)?.into_iter().map(|(uri, id)| Ok((destination.load_xml(&uri)?, id))).collect::<Result<Vec<_>>>()?;
-        if let Some((_, xml)) = declared(destination, NUMBERING, false)? {
-            let root = xml.root()?;
-            roots.push((xml, root));
-        }
-        for (xml, root) in roots {
+        let mut parts = story_parts(destination)?;
+        if let Some((_, xml)) = declared(destination, NUMBERING, false)? { parts.push(xml); }
+        for xml in parts {
             let doc = xml.read()?;
-            for id in doc.descendants(root)? {
+            for id in doc.element_ids() {
                 let e = doc.element(id)?;
                 for (i, value) in identifiers(e) { used.ids.entry(i.kind).or_default().insert(integer(Some(value), i.radix)?); }
                 if e.name.expanded() == (W, "bookmarkStart") { used.bookmark_names.extend(e.attribute(W, "name").map(str::to_owned)); }
@@ -97,12 +96,14 @@ impl Used {
         }
         Ok(used)
     }
-    fn allocate(&mut self, kind: &'static str, radix: u32) -> Result<String> {
+    fn allocate(&mut self, kind: &'static str, radix: u32) -> String {
         let used = self.ids.entry(kind).or_default();
         // Zero is a valid abstract definition, but means "no numbering" in an instance.
-        let id = (i64::from(kind != "abstract")..).find(|id| !used.contains(id)).unwrap();
+        let start = match kind { "abstract" => 0, "drawing" => self.min_drawing, _ => 1 };
+        let id = (start..).find(|id| !used.contains(id)).unwrap();
         used.insert(id);
-        Ok(if radix == 16 { format!("{id:08X}") } else { id.to_string() })
+        if kind == "drawing" { self.min_drawing = id + 1; }
+        if radix == 16 { format!("{id:08X}") } else { id.to_string() }
     }
 }
 
@@ -174,7 +175,7 @@ impl<'a> Import<'a> {
             let doc = xml.read()?;
             detach(&doc, find_id(&doc, doc.root, local, attr, ident)?.ok_or_else(|| invalid(format!("Missing {local} numbering definition")))?)?
         };
-        let mapped = self.used.allocate(kind, 10)?;
+        let mapped = self.used.allocate(kind, 10);
         self.nums.insert((local, ident), mapped.clone());
         let root = copy.root;
         set_word_attribute(&mut copy, root, attr, &mapped)?;
@@ -238,14 +239,11 @@ impl<'a> Import<'a> {
             if let Some(value) = mapped { set_word_attribute(&mut doc, id, "val", &value)?; }
             // The definitions and bookmarks that other nodes refer to by ID are mapped where they are copied.
             for (i, _) in identifiers(&e).filter(|(i, _)| matches!(i.kind, "drawing" | "durable" | "nsid" | "paragraph")) {
-                doc.set_attribute(id, i.uri, i.local, &self.used.allocate(i.kind, i.radix)?, None)?;
+                doc.set_attribute(id, i.uri, i.local, &self.used.allocate(i.kind, i.radix), None)?;
             }
             if matches!(name, (W, "bookmarkStart" | "bookmarkEnd")) {
                 let key = (uri.to_string(), integer(word("id"), 10)?);
-                if !self.bookmarks.contains_key(&key) {
-                    self.bookmarks.insert(key.clone(), Bookmark { id: self.used.allocate("bookmark", 10)?, ..Default::default() });
-                }
-                let bookmark = self.bookmarks.get_mut(&key).unwrap();
+                let bookmark = self.bookmarks.entry(key).or_insert_with(|| Bookmark { id: self.used.allocate("bookmark", 10), ..Default::default() });
                 set_word_attribute(&mut doc, id, "id", &bookmark.id)?;
                 if name.1 == "bookmarkEnd" { bookmark.ends += 1; } else {
                     bookmark.starts += 1;
@@ -315,6 +313,7 @@ impl<'a> Import<'a> {
                 index += 1;
             }
         }
+        if self.destination.next_drawing_id > 0 { self.destination.next_drawing_id = u32::try_from(self.used.min_drawing).unwrap_or(u32::MAX); }
         Ok(result)
     }
 }
@@ -324,26 +323,22 @@ pub fn import_blocks(
     if source.same_state(destination) { return Err(invalid("Use copy_to for copies within one document")); }
     if elements.is_empty() { return Ok(Vec::new()); }
     let target_uri = destination.owner(parent)?;
-    let mut selections = Vec::new();
-    for (xml, id) in elements {
-        let uri = source.owner(xml)?;
+    let uris: Vec<String> = elements.iter().map(|(xml, _)| source.owner(xml)).collect::<Result<_>>()?;
+    let mut selected = HashSet::with_capacity(elements.len());
+    for (uri, (_, id)) in uris.iter().zip(elements) {
+        if !selected.insert((uri.as_str(), *id)) { return Err(invalid("Import selection contains duplicate blocks")); }
+    }
+    let mut detached = Vec::with_capacity(elements.len());
+    for ((xml, id), uri) in elements.iter().zip(&uris) {
         let doc = xml.read()?;
         if !matches!(text::name(&doc, *id), Some("p" | "tbl")) { return Err(invalid("Import accepts paragraph/table blocks")); }
         text::context(&doc, *id)?;
-        if selections.iter().any(|(selected_uri, selected_id)| selected_uri == &uri && selected_id == id) {
-            return Err(invalid("Import selection contains duplicate blocks"));
-        }
-        selections.push((uri, *id));
-    }
-    for ((xml, id), (uri, _)) in elements.iter().zip(&selections) {
-        let doc = xml.read()?;
         let mut ancestor = doc.node(*id)?.parent;
-        while let Some(id) = ancestor {
-            if selections.iter().any(|(selected_uri, selected_id)| selected_uri == uri && *selected_id == id) {
-                return Err(invalid("Import selection contains nested blocks"));
-            }
-            ancestor = doc.node(id)?.parent;
+        while let Some(anc) = ancestor {
+            if selected.contains(&(uri.as_str(), anc)) { return Err(invalid("Import selection contains nested blocks")); }
+            ancestor = doc.node(anc)?.parent;
         }
+        detached.push((detach(&doc, *id)?, uri.as_str()));
     }
     let position = {
         let doc = parent.read()?;
@@ -355,15 +350,15 @@ pub fn import_blocks(
         let position = index.unwrap_or_else(|| children.iter().position(|&id| text::name(&doc, id) == Some("sectPr")).unwrap_or(children.len()));
         if position > children.len() { return Err(invalid("Invalid import index")); }
         if text::name(&doc, parent_id) == Some("tc") && position == children.len() {
-            let (xml, id) = elements.last().unwrap();
-            if text::name(&*xml.read()?, *id) != Some("p") { return Err(invalid("A table cell must end in a paragraph; insert before its final paragraph")); }
+            let (last, _) = detached.last().unwrap();
+            if text::name(last, last.root) != Some("p") { return Err(invalid("A table cell must end in a paragraph; insert before its final paragraph")); }
         }
         position
     };
     let mut source_data = source.lock()?;
     let mut destination_data = destination.lock()?;
     let mut operation = Import::new(&mut source_data, &mut destination_data)?;
-    for ((xml, id), (uri, _)) in elements.iter().zip(&selections) { operation.add(detach(&*xml.read()?, *id)?, uri, Kind::Content)?; }
+    for (copy, uri) in detached { operation.add(copy, uri, Kind::Content)?; }
     operation.finish((target_uri, parent.clone(), parent_id), position)
 }
 

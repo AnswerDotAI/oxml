@@ -185,6 +185,12 @@ def test_real_docx_noop_metadata_noise_and_changed_dependency_refusal():
     assert endpoint(result) == endpoint(after)
     after.package.replace_part(style, after.package.read_part(style).replace(b'<w:styles', b'<w:styles test="changed"', 1))
     with pytest.raises(NotImplementedError, match='dependencies'): compare(before, after, author='Reviewer')
+    linked = Document.open(Path(__file__).parent/'fixtures/crosspart/footer-contain-hyperlink.docx')
+    linked_after = Document.from_bytes(linked.bytes())
+    rel = next(r for r in linked_after.package.relationships('/word/footer1.xml') if r['type'].endswith('/hyperlink'))
+    linked_after.package.remove_relationship('/word/footer1.xml', rel['id'])
+    linked_after.package.add_relationship('/word/footer1.xml', rel['type'], 'https://example.org/', 'External', rel['id'])
+    with pytest.raises(NotImplementedError, match='dependencies'): compare(linked, linked_after, author='Reviewer')
 
 def test_empty_field_insertion_and_existing_revision_refusal():
     before = document(paragraph(('abc', '')))
