@@ -4,8 +4,7 @@ import json
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 import pytest
-from oxml import Tree, w, namespaces, _core
-from oxml.model import types
+from oxml import Tree, w, namespaces, namespace_uris, _core
 
 FIXTURES = Path(__file__).parent/'fixtures'
 metadata = json.loads((Path(__file__).parents[1]/'schema/metadata.json').read_text())
@@ -19,11 +18,13 @@ def rules(report): return {i['rule_id'] for i in report['issues']}
 def parsed(source): return ET.fromstring(source, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
 
 def test_whole_vocabulary_nominal_types_and_contextual_dispatch():
-    assert len(types) == sum(not t['is_abstract'] for t in metadata['types'].values())
-    for type_id, cls in types.items():
-        prefix = type_id.rsplit('/', 1)[-1].split(':')[0]
-        assert getattr(namespaces[prefix], metadata['types'][type_id]['class_name']) is cls
-    assert w.Deleted is not w.DeletedRun
+    expected_types = sum(not t['is_abstract'] for t in metadata['types'].values())
+    assert isinstance(namespace_uris, dict) and isinstance(namespaces, dict)
+    assert sum(len(_core.facade_names(p)) for p in namespace_uris) == expected_types + len(metadata['enums'])
+    assert 'Paragraph' in dir(w) and 'BorderValues' in dir(w) and '_prefix' not in dir(w)
+    assert w.Paragraph.type_id == 'w:CT_P/w:p' and w.Paragraph is namespaces['w'].Paragraph and namespaces['w'] is w and w.Deleted is not w.DeletedRun
+    assert namespaces['wp'].Extent.type_id == 'a:CT_PositiveSize2D/wp:extent'
+    with pytest.raises(AttributeError): _ = w.NoSuchElement
     inline = Tree(part('pandoc/track_changes_scrubbed_metadata.docx'))
     paragraph = Tree(part('pandoc/paragraph_insertion_deletion.docx'))
     assert inline.count(w.DeletedRun) > 0 and inline.count(w.Deleted) == 0

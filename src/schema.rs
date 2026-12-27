@@ -9,16 +9,17 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 const DATA: &str = include_str!("../schema/metadata.json");
+include!(concat!(env!("OUT_DIR"), "/namespaces.rs"));
 pub(crate) const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const VERSIONS: [&str; 7] = ["Office2007", "Office2010", "Office2013", "Office2016", "Office2019", "Office2021", "Microsoft365"];
 static SCHEMA: OnceLock<Value> = OnceLock::new();
 pub(crate) fn schema() -> &'static Value { SCHEMA.get_or_init(|| serde_json::from_str(DATA).expect("generated schema JSON")) }
 pub(crate) fn s(v: &Value) -> &str { v.as_str().unwrap_or("") }
 pub(crate) fn arr(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or(&[]) }
-fn rank(v: &str) -> Option<u8> { if v.is_empty() { Some(0) } else { VERSIONS.iter().position(|version| *version == v).map(|i| i as u8) } }
+pub(crate) fn rank(v: &str) -> Option<u8> { if v.is_empty() { Some(0) } else { VERSIONS.iter().position(|version| *version == v).map(|i| i as u8) } }
 pub(crate) fn available(v: &str, target: &str) -> bool { matches!((rank(v), rank(target)), (Some(a), Some(b)) if a <= b) }
 pub fn check_target(target: &str) -> Result<()> { if VERSIONS.contains(&target) { Ok(()) } else { Err(invalid("unknown validation target")) } }
-pub(crate) fn namespace(prefix: &str) -> &'static str { s(&schema()["namespaces"][prefix]) }
+pub(crate) fn namespace(prefix: &str) -> &'static str { NAMESPACES.binary_search_by_key(&prefix, |&(p, _)| p).map_or("", |i| NAMESPACES[i].1) }
 pub(crate) fn expanded(q: &str) -> (&'static str, &str) { let (prefix, local) = q.split_once(':').unwrap_or(("", q)); (namespace(prefix), local) }
 fn qname(id: &str) -> &str { id.rsplit('/').next().unwrap_or("") }
 fn attribute<'a>(n: &'a Node, q: &str) -> Option<&'a str> { let (uri, local) = expanded(q); n.element()?.attribute(uri, local) }
@@ -51,33 +52,55 @@ impl Report {
 }
 
 #[pyfunction]
-pub fn namespace_bindings() -> HashMap<&'static str, &'static str> {
-    schema()["namespaces"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), s(v))).collect()
-}
-pub(crate) fn prefix_of(uri: &str) -> &'static str {
-    schema()["namespaces"].as_object().unwrap().iter().find(|(_, v)| s(v) == uri).map_or("", |(p, _)| p.as_str())
-}
+pub fn namespace_bindings() -> HashMap<&'static str, &'static str> { NAMESPACES.iter().copied().collect() }
+pub(crate) fn prefix_of(uri: &str) -> &'static str { NAMESPACES.iter().find(|&&(_, u)| u == uri).map_or("", |&(p, _)| p) }
 
-type FacadeEnum = (&'static str, &'static str, &'static str, Vec<(&'static str, &'static str)>);
-type FacadeAttribute = (&'static str, &'static str);
-type FacadeType = (&'static str, &'static str, &'static str, bool, Vec<FacadeAttribute>);
+type FacadeEnum = (&'static str, Vec<(&'static str, &'static str)>);
+type FacadeType = (&'static str, bool, Vec<(&'static str, &'static str)>);
+
+#[derive(Default)]
+struct FacadeIndex { by_name: HashMap<(&'static str, &'static str), (bool, &'static str)>, enums: HashMap<&'static str, &'static Value> }
+
+fn facade_index() -> &'static FacadeIndex {
+    static INDEX: OnceLock<FacadeIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index = FacadeIndex::default();
+        for e in schema()["enums"].as_object().unwrap().values() {
+            let full = s(&e["full_name"]);
+            index.enums.insert(full, e);
+            index.by_name.insert((s(&e["Type"]).split(':').next().unwrap_or(""), s(&e["Name"])), (false, full));
+        }
+        for (id, t) in schema()["types"].as_object().unwrap() {
+            if !t["is_abstract"].as_bool().unwrap_or(false) {
+                index.by_name.insert((qname(id).split(':').next().unwrap_or(""), s(&t["class_name"])), (true, id.as_str()));
+            }
+        }
+        index
+    })
+}
 
 #[pyfunction]
-pub fn facade_enums() -> Vec<FacadeEnum> {
-    schema()["enums"].as_object().unwrap().values().map(|e| {
-        let prefix = s(&e["Type"]).split(':').next().unwrap_or("");
-        let members = arr(&e["Facets"]).iter().map(|f| (f["Name"].as_str().filter(|n| !n.is_empty()).unwrap_or(s(&f["Value"])), s(&f["Value"]))).collect();
-        (s(&e["full_name"]), prefix, s(&e["Name"]), members)
-    }).collect()
+pub fn facade_enum(full_name: &str) -> Option<FacadeEnum> {
+    let e = *facade_index().enums.get(full_name)?;
+    let members = arr(&e["Facets"]).iter().map(|f| (f["Name"].as_str().filter(|n| !n.is_empty()).unwrap_or(s(&f["Value"])), s(&f["Value"]))).collect();
+    Some((s(&e["Name"]), members))
 }
 
 #[pyfunction]
-pub fn facade_types() -> Vec<FacadeType> {
-    schema()["types"].as_object().unwrap().iter().filter(|(_, t)| !t["is_abstract"].as_bool().unwrap_or(false)).map(|(id, t)| {
-        let prefix = qname(id).split(':').next().unwrap_or("");
-        let attrs = arr(&t["attributes"]).iter().map(|a| (s(&a["PropertyName"]), s(&a["Type"]))).collect();
-        (id.as_str(), prefix, s(&t["class_name"]), t["is_text"].as_bool().unwrap_or(false), attrs)
-    }).collect()
+pub fn facade_type(type_id: &str) -> Option<FacadeType> {
+    let t = schema()["types"].as_object().unwrap().get(type_id).filter(|t| !t["is_abstract"].as_bool().unwrap_or(false))?;
+    let attrs = arr(&t["attributes"]).iter().map(|a| (s(&a["PropertyName"]), s(&a["Type"]))).collect();
+    Some((s(&t["class_name"]), t["is_text"].as_bool().unwrap_or(false), attrs))
+}
+
+#[pyfunction]
+pub fn facade_lookup(prefix: &str, name: &str) -> Option<(bool, &'static str)> { facade_index().by_name.get(&(prefix, name)).copied() }
+
+#[pyfunction]
+pub fn facade_names(prefix: &str) -> Vec<&'static str> {
+    let mut names: Vec<_> = facade_index().by_name.keys().filter(|(p, _)| *p == prefix).map(|&(_, n)| n).collect();
+    names.sort_unstable();
+    names
 }
 
 type QName = (&'static str, &'static str);
@@ -86,8 +109,7 @@ type QName = (&'static str, &'static str);
 struct SchemaIndex {
     roots: HashMap<QName, Option<&'static str>>, root_candidates: HashMap<QName, Vec<&'static str>>,
     children: HashMap<&'static str, HashMap<QName, Option<&'static str>>>, semantics: HashMap<QName, Vec<Rule>>, element_versions: HashMap<QName, u8>,
-    namespace_versions: HashMap<&'static str, u8>, enums: HashMap<&'static str, &'static Value>, particles: HashMap<&'static str, Particle>,
-    child_order: HashMap<&'static str, HashMap<QName, usize>>
+    namespace_versions: HashMap<&'static str, u8>, particles: HashMap<&'static str, Particle>, child_order: HashMap<&'static str, HashMap<QName, usize>>
 }
 
 fn schema_index() -> &'static SchemaIndex {
@@ -116,13 +138,12 @@ fn schema_index() -> &'static SchemaIndex {
         for (number, source) in arr(&schema()["semantics"]).iter().enumerate() {
             index.semantics.entry(expanded(s(&source["Context"]))).or_default().push(Rule { number, source, check: Check::compile(s(&source["Test"])) });
         }
-        for definition in schema()["enums"].as_object().unwrap().values() { index.enums.insert(s(&definition["full_name"]), definition); }
         index
     })
 }
 
 fn has_facet(definition: &Value, value: &str) -> bool { arr(&definition["Facets"]).iter().any(|f| s(&f["Value"]) == value) }
-pub fn enum_contains(full_name: &str, value: &str) -> bool { schema_index().enums.get(full_name).is_some_and(|e| has_facet(e, value)) }
+pub fn enum_contains(full_name: &str, value: &str) -> bool { facade_index().enums.get(full_name).is_some_and(|e| has_facet(e, value)) }
 
 fn resolve(n: &Node, parent: Option<&str>) -> Option<&'static str> {
     let index = schema_index();
@@ -175,7 +196,7 @@ pub fn on_off_attributes() -> Vec<(&'static str, &'static str)> {
     schema()["types"].as_object().unwrap().values().flat_map(|t| {
         arr(&t["attributes"]).iter().filter_map(move |a| {
             let kind = s(&a["Type"]).strip_prefix("EnumValue<")?.strip_suffix('>')?;
-            let e = schema_index().enums.get(kind)?;
+            let e = facade_index().enums.get(kind)?;
             let facets = arr(&e["Facets"]);
             (facets.len() == 2 && facets.iter().any(|f| f["Value"] == "on") && facets.iter().any(|f| f["Value"] == "off"))
                 .then(|| (s(&t["qname"]), s(&a["QName"])))
@@ -393,7 +414,7 @@ fn lexical(kind: &str, value: &str, gaps: &mut BTreeSet<String>) -> bool {
         }
         _ if kind.starts_with("EnumValue<") => {
             let name = kind.trim_start_matches("EnumValue<").trim_end_matches('>');
-            match schema_index().enums.get(name) { Some(e) => check_enum(e, value, gaps), None => { gaps.insert(format!("enum-source:{name}")); true } }
+            match facade_index().enums.get(name) { Some(e) => check_enum(e, value, gaps), None => { gaps.insert(format!("enum-source:{name}")); true } }
         }
         _ => { gaps.insert(format!("lexical:{kind}")); true }
     }
@@ -767,14 +788,14 @@ fn effective(doc: &Document, id: usize, target: &str, mut report: Option<&mut Re
 
 /// The elements whose innermost ancestors, themselves included, match `path`.
 fn path_nodes(doc: &Document, path: &[QName], target: &str) -> Vec<usize> {
-    let mut result = Vec::new();
-    let mut pending = vec![(doc.root, Vec::new())];
-    while let Some((id, mut lineage)) = pending.pop() {
+    fn visit<'a>(doc: &'a Document, id: usize, path: &[QName], target: &str, lineage: &mut Vec<(&'a str, &'a str)>, result: &mut Vec<usize>) {
         lineage.push(doc.element(id).unwrap().name.expanded());
-        if lineage.len() > path.len() { lineage.remove(0); }
-        if lineage == path { result.push(id); }
-        for child in effective(doc, id, target, None) { pending.push((child, lineage.clone())); }
+        if lineage.ends_with(path) { result.push(id); }
+        for child in effective(doc, id, target, None) { visit(doc, child, path, target, lineage, result); }
+        lineage.pop();
     }
+    let mut result = Vec::new();
+    visit(doc, doc.root, path, target, &mut Vec::new(), &mut result);
     result
 }
 /// An attribute's value, or `None` when it is absent or empty.

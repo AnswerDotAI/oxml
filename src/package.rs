@@ -3,6 +3,7 @@ use crate::schema::{namespace, s, schema};
 use crate::xml::{self, check_local, escaped, xml_char, Attribute, Document, Element, Name, NodeKind};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -18,8 +19,9 @@ const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-type
 const REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const REL_CT: &str = "application/vnd.openxmlformats-package.relationships+xml";
 const MAIN_CT: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+const OFFICE_REL_PREFIX: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+const STRICT_REL_PREFIX: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
 const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
-const STRICT_REL: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
 const MAX_ENTRIES: usize = 10_000;
 const MAX_PART: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 1024 * 1024 * 1024;
@@ -169,7 +171,10 @@ fn records(doc: &Document) -> impl Iterator<Item = (usize, &Element)> {
     })
 }
 
-fn is_office_document(kind: &str) -> bool { [OFFICE_REL, STRICT_REL].contains(&kind) }
+pub(crate) fn canonical_relationship_kind(kind: &str) -> Cow<'_, str> {
+    match kind.strip_prefix(STRICT_REL_PREFIX) { Some(suffix) => Cow::Owned(format!("{OFFICE_REL_PREFIX}{suffix}")), None => Cow::Borrowed(kind) }
+}
+fn is_office_document(kind: &str) -> bool { canonical_relationship_kind(kind) == OFFICE_REL }
 fn is_signature(kind: &str) -> bool { kind.contains("/digital-signature/") }
 
 fn append_record(doc: &mut Document, local: &str, attributes: &[(&str, &str)]) -> Result<()> {
@@ -184,6 +189,7 @@ fn append_record(doc: &mut Document, local: &str, attributes: &[(&str, &str)]) -
 
 #[derive(Clone)]
 pub struct Relationship { node_id: usize, pub id: String, pub kind: String, pub target: String, pub mode: String }
+impl Relationship { pub(crate) fn canonical_kind(&self) -> Cow<'_, str> { canonical_relationship_kind(&self.kind) } }
 
 pub struct PackageData {
     original: Arc<[u8]>, archive: ZipArchive<Cursor<Arc<[u8]>>>, names: BTreeMap<String, String>, changes: BTreeMap<String, Option<Vec<u8>>>, main: String,
@@ -327,7 +333,7 @@ impl PackageData {
     fn metadata(&mut self, uri: &str) -> Result<Xml> {
         let name = self.existing(uri)?;
         if let Some((xml, _)) = self.loaded.get(&name) { return Ok(xml.clone()); }
-        let xml = Xml::from_bytes_limited(&self.stored_data(&name)?, MAX_METADATA as usize, 129)?;
+        let xml = Xml::new(&self.stored_data(&name)?)?;
         check_metadata(&*xml.read()?, rels_source(&name).as_deref())?;
         self.loaded.insert(name, (xml.clone(), 0));
         Ok(xml)
@@ -555,7 +561,7 @@ impl PackageData {
     /// The parts that `source_uri` relates to internally as `kind`.
     fn targets(&mut self, source_uri: &str, kind: &str) -> Result<Vec<String>> {
         let source = self.relationship_source(source_uri)?;
-        let rels = self.rels(&source, |r| r.attribute("", "Type") == Some(kind))?;
+        let rels = self.rels(&source, |r| r.attribute("", "Type").is_some_and(|t| canonical_relationship_kind(t) == kind))?;
         rels.iter().filter(|r| r.mode == "Internal").map(|r| self.relationship_target(&source, &r.target)).collect()
     }
 

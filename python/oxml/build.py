@@ -8,6 +8,7 @@ assert b'<w:jc w:val="center"' in e.p(e.pPr(e.jc(val='center')), e.r(e.t('Title'
 """
 # - order: 3
 # - title: Building XML and fields
+from functools import cache
 from fastcore.xml import E as _E, XML as _XML
 from . import _core
 from .model import Element, Tree, namespace_uris
@@ -36,7 +37,8 @@ class XML(_XML):
         "Serialize to UTF-8 XML bytes for insertion into a live tree, declaring every namespace binding."
         return self.render({}).encode('utf-8')
 
-_onoff = set(_core.on_off_attributes())
+@cache
+def _onoff(): return set(_core.on_off_attributes())
 
 class E(_E):
     "Namespace-aware XML factory with SDK prefixes; on/off-only `val` attributes take booleans as `'on'`/`'off'`."
@@ -45,7 +47,7 @@ class E(_E):
         if prefix not in self._ns and prefix in namespace_uris: return namespace_uris[prefix]
         return super()._namespace(prefix)
     def attr_value(self, tag, name, value):
-        if isinstance(value, bool) and (tag, name) in _onoff: return 'on' if value else 'off'
+        if isinstance(value, bool) and (tag, name) in _onoff(): return 'on' if value else 'off'
         return super().attr_value(tag, name, value)
 
 e = E('w', attr_ns='w')

@@ -37,15 +37,18 @@ fn style_paragraph(doc: &mut Document, paragraph: usize, first: bool) -> Result<
 pub struct Footnotes { package: Package }
 impl Footnotes {
     fn ensure_styles(&self) -> Result<()> {
-        for (id, display, kind, base, paragraph, run) in [
-            ("FootnoteText", "footnote text", "paragraph", "Normal", &[r#"spacing w:after="0" w:line="240" w:lineRule="auto""#][..],
-                &[r#"sz w:val="20""#, r#"szCs w:val="20""#][..]),
-            ("FootnoteReference", "footnote reference", "character", "DefaultParagraphFont", &[][..], &[r#"vertAlign w:val="superscript""#][..]),
+        for (id, display, kind, base, body) in [
+            ("FootnoteText", "footnote text", "paragraph", "Normal",
+                r#"<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>"#),
+            ("FootnoteReference", "footnote reference", "character", "DefaultParagraphFont", r#"<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>"#),
         ] {
             match definitions::style_get(&self.package, id) { Ok(_) => continue, Err(Error::Missing(_)) => (), Err(e) => return Err(e) }
-            let base = match definitions::style_get(&self.package, base) { Ok(_) => Some(base), Err(Error::Missing(_)) => None, Err(e) => return Err(e) };
-            let fragments = |values: &[&str]| values.iter().map(|s| format!(r#"<w:{s} xmlns:w="{W}"/>"#).into_bytes()).collect();
-            definitions::style_add(&self.package, id, Some(display), kind, base, fragments(paragraph), fragments(run))?;
+            let based_on = match definitions::style_get(&self.package, base) {
+                Ok(_) => format!(r#"<w:basedOn w:val="{base}"/>"#), Err(Error::Missing(_)) => String::new(), Err(e) => return Err(e)
+            };
+            let style = parse(format!(r#"<w:style xmlns:w="{W}" w:type="{kind}" w:styleId="{id}"><w:name w:val="{display}"/>{based_on}{body}</w:style>"#))?;
+            let xml = definitions::part_xml(&self.package, "StyleDefinitionsPart", true)?.unwrap();
+            xml.attach_document(xml.root()?, &style, None)?;
         }
         Ok(())
     }

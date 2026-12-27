@@ -1,6 +1,6 @@
 //! Selected subtree import with per-operation dependency and identifier maps.
 use crate::{
-    definitions::{children, find_id, set_word_attribute, word_attribute}, error::{invalid, unsupported, Result}, images::WP,
+    definitions::{children, find_id, set_word_attribute, word_attribute}, error::{invalid, unique, unsupported, Result}, images::WP, links::HYPERLINK,
     package::{Package, PackageData, Relationship}, package_schema::{declared, story_parts}, schema::{insertion_position, MC},
     text::{self, unique_child, R, W, W14}, xml::{Attribute, Document, Element, Xml}
 };
@@ -146,9 +146,9 @@ impl<'a> Import<'a> {
         let (uri, xml) = self.definition(Kind::Styles)?;
         let mut copy = {
             let doc = xml.read()?;
-            let mut matches = children(&doc, doc.root, "style")?.filter(|&id| word_attribute(&doc, id, "styleId") == Some(ident));
-            let id = matches.next().ok_or_else(|| invalid(format!("Missing style {ident}")))?;
-            if matches.next().is_some() { return Err(invalid(format!("Ambiguous style {ident}"))); }
+            let id = unique(
+                children(&doc, doc.root, "style")?.filter(|&id| word_attribute(&doc, id, "styleId") == Some(ident)), format!("Ambiguous style {ident}"))?
+            .ok_or_else(|| invalid(format!("Missing style {ident}")))?;
             detach(&doc, id)?
         };
         let mapped = fresh(ident, &mut self.used.style_ids, usize::MAX);
@@ -201,11 +201,10 @@ impl<'a> Import<'a> {
     fn relationship(&mut self, key: RelationshipKey) -> Result<()> {
         if self.relationships.contains_key(&key) { return Ok(()); }
         let (uri, _, ident) = &key;
-        let relationship = self.source.relationship(uri, ident)?.ok_or_else(|| invalid(format!("Missing relationship {ident} in {uri}")))?;
+        let mut relationship = self.source.relationship(uri, ident)?.ok_or_else(|| invalid(format!("Missing relationship {ident} in {uri}")))?;
+        relationship.kind = relationship.canonical_kind().into_owned();
         let image = relationship.kind == format!("{R}/image");
-        if !image && relationship.kind != format!("{R}/hyperlink") {
-            return Err(unsupported(format!("Unsupported imported relationship: {}", relationship.kind)));
-        }
+        if !image && relationship.kind != HYPERLINK { return Err(unsupported(format!("Unsupported imported relationship: {}", relationship.kind))); }
         let target = if relationship.mode != "Internal" { relationship.target.clone() }
         else if image { self.image(self.source.relationship_target(uri, &relationship.target)?)? }
         else { return Err(unsupported("Internal hyperlink package targets are unsupported")); };

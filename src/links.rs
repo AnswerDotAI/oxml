@@ -1,10 +1,11 @@
 //! Bookmark markers and hyperlink wrappers over native story ranges.
-use crate::{error::{invalid, unsupported, Error, Result}, package::{Package, Relationship}, text::{self, Range, Story, View, R, W}, xml::{self, Document, Xml}};
+use crate::{
+    error::{invalid, unique, unsupported, Error, Result}, package::{Package, Relationship}, text::{self, Range, Story, View, R, W}, xml::{self, Document, Xml}
+};
 use pyo3::prelude::*;
 use std::collections::HashSet;
 
-const HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
-const STRICT_HYPERLINK: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink";
+pub(crate) const HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 fn editable(story: &Story) -> Result<()> { if story.view != View::Current { return Err(unsupported("Original text view is read-only")); } Ok(()) }
 fn selection(story: &Story, span: &Range, anchor: bool) -> Result<text::Selection> {
     editable(story)?;
@@ -20,11 +21,6 @@ fn name_value(name: &str) -> Result<()> {
     Ok(())
 }
 fn integer(value: Option<&str>) -> Result<i64> { value.unwrap_or("").parse().map_err(|_| invalid("Invalid bookmark ID")) }
-fn unique(mut values: impl Iterator<Item = usize>, label: &str) -> Result<Option<usize>> {
-    let first = values.next();
-    if values.next().is_some() { return Err(Error::Invalid(format!("Ambiguous {label}"))); }
-    Ok(first)
-}
 fn marker(local: &str, ident: &str, name: Option<&str>) -> Result<Document> {
     let mut result = Document::from_element(text::word_element(local));
     result.set_attribute(result.root, W, "id", ident, Some("w"))?;
@@ -53,36 +49,30 @@ pub fn field(instruction: &str, text: &str, properties: Option<Vec<u8>>) -> Resu
     Ok(Xml::from_document(field))
 }
 
-fn ref_field(name: &str, text: &str, switches: &str) -> Result<Xml> {
-    if !name.chars().next().is_some_and(|c| c == '_' || c.is_alphabetic()) || !name.chars().all(|c| c == '_' || c.is_alphanumeric()) {
-        return Err(invalid("REF construction requires a simple identifier bookmark name"));
-    }
-    field(&format!("REF {name} {switches}"), text, None)
-}
-
 #[pyclass(name = "NativeBookmarks", module = "oxml._core", from_py_object)]
 #[derive(Clone)]
 pub struct Bookmarks { story: Story }
+impl Bookmarks {
+    fn visible<'a>(&'a self, doc: &'a Document) -> Result<impl Iterator<Item = usize> + 'a> {
+        Ok(doc.descendants(self.story.element)?.filter(|&id| {
+            text::name(doc, id) == Some("bookmarkStart")
+                && std::iter::successors(Some(id), |&id| doc.node(id).ok()?.parent).all(|id| self.story.view.includes(text::name(doc, id).unwrap_or("")))
+        }))
+    }
+}
 #[pymethods]
 impl Bookmarks {
     #[new]
     pub fn new(story: Story) -> Self { Self { story } }
     pub fn items(&self) -> Result<Vec<Bookmark>> {
         let doc = self.story.xml.read()?;
-        let nodes = doc.descendants(self.story.element)?;
-        Ok(nodes.filter(|&id| {
-            text::name(&doc, id) == Some("bookmarkStart")
-                && std::iter::successors(Some(id), |&id| doc.node(id).ok()?.parent).all(|id| self.story.view.includes(text::name(&doc, id).unwrap_or("")))
-        }).map(|element| Bookmark { bookmarks: self.clone(), element }).collect())
+        let items = self.visible(&doc)?.map(|element| Bookmark { bookmarks: self.clone(), element }).collect();
+        Ok(items)
     }
     pub fn find(&self, name: &str) -> Result<Option<Bookmark>> {
-        let mut found = None;
-        for bookmark in self.items()? {
-            if bookmark.name()?.as_deref() != Some(name) { continue; }
-            if found.is_some() { return Err(invalid("Ambiguous bookmark name")); }
-            found = Some(bookmark);
-        }
-        Ok(found)
+        let doc = self.story.xml.read()?;
+        let found = unique(self.visible(&doc)?.filter(|&id| doc.attribute(id, W, "name") == Some(name)), "Ambiguous bookmark name")?;
+        Ok(found.map(|element| Bookmark { bookmarks: self.clone(), element }))
     }
     pub fn add(&self, span: &Range, name: &str) -> Result<Bookmark> {
         let selected = selection(&self.story, span, true)?;
@@ -106,22 +96,11 @@ impl Bookmarks {
         })?;
         Ok(Bookmark { bookmarks: self.clone(), element })
     }
-    #[pyo3(signature=(name, text=None, switches=""))]
-    pub fn reference(&self, name: &str, text: Option<&str>, switches: &str) -> Result<Xml> {
-        let text = match text {
-            Some(s) => s.to_string(), None => self.find(name)?.ok_or_else(|| Error::Missing(format!("No bookmark named {name}")))?.text()?
-        };
-        ref_field(name, &text, switches)
-    }
 }
 #[pyclass(name = "NativeBookmark", module = "oxml._core", from_py_object)]
 #[derive(Clone)]
 pub struct Bookmark { bookmarks: Bookmarks, element: usize }
 impl Bookmark {
-    fn text(&self) -> Result<String> {
-        let range = self.range()?;
-        Ok(range.story.text_native()?.chars().skip(range.start).take(range.end - range.start).collect())
-    }
     fn end(&self) -> Result<usize> {
         let doc = self.bookmarks.story.xml.read()?;
         let ident = integer(doc.element(self.element)?.attribute(W, "id"))?;
@@ -133,7 +112,7 @@ impl Bookmark {
             if text::name(&doc, id) == Some("bookmarkStart") { starts.push(id); } else { ends.push(id); }
         }
         if starts.len() != 1 { return Err(invalid("Ambiguous bookmark ID")); }
-        unique(ends.into_iter(), "bookmark end")?.ok_or_else(|| invalid("Bookmark end is missing from this story"))
+        unique(ends.into_iter(), "Ambiguous bookmark end")?.ok_or_else(|| invalid("Bookmark end is missing from this story"))
     }
 }
 #[pymethods]
@@ -153,12 +132,6 @@ impl Bookmark {
         let end = self.end()?;
         self.bookmarks.story.marker_range(self.element, end)?;
         self.xml().edit(|doc| { doc.remove(end)?; doc.remove(self.element) })
-    }
-    #[pyo3(signature=(text=None, switches=""))]
-    pub fn reference(&self, text: Option<&str>, switches: &str) -> Result<Xml> {
-        let name = self.name()?.ok_or_else(|| invalid("Bookmark name is missing"))?;
-        let text = match text { Some(s) => s.to_string(), None => self.text()? };
-        ref_field(&name, &text, switches)
     }
 }
 
@@ -186,8 +159,8 @@ impl Hyperlinks {
         Ok(uri)
     }
     fn find_external(&self, uri: &str, target: &str) -> Result<Option<String>> {
-        let found = self.package.lock()?.relationships(uri)?.into_iter()
-            .find(|r| matches!(r.kind.as_str(), HYPERLINK | STRICT_HYPERLINK) && r.mode == "External" && r.target == target);
+        let found =
+            self.package.lock()?.relationships(uri)?.into_iter().find(|r| r.canonical_kind() == HYPERLINK && r.mode == "External" && r.target == target);
         Ok(found.map(|r| r.id))
     }
     fn external_relationship(&self, uri: &str, target: &str) -> Result<String> {
@@ -199,7 +172,7 @@ impl Hyperlinks {
         Ok(doc.element_ids().into_iter().filter(|&id| doc.element(id).unwrap().attributes.iter().any(|a| a.value == ident)).count())
     }
     fn release(&self, uri: &str, relation: Option<Relationship>) -> Result<()> {
-        let Some(rel) = relation.filter(|r| matches!(r.kind.as_str(), HYPERLINK | STRICT_HYPERLINK)) else { return Ok(()) };
+        let Some(rel) = relation.filter(|r| r.canonical_kind() == HYPERLINK) else { return Ok(()) };
         if self.references(&rel.id)? == 0 { self.package.remove_relationship(uri, &rel.id)?; }
         Ok(())
     }
@@ -271,7 +244,7 @@ impl Hyperlink {
             if self.xml().attribute(self.element, R, "id")?.is_some() { return Err(Error::Missing("Hyperlink relationship is missing".into())); }
             return Ok(self.anchor()?.map(|a| format!("#{a}")));
         };
-        if !matches!(rel.kind.as_str(), HYPERLINK | STRICT_HYPERLINK) { return Err(invalid("Hyperlink ID references a different relationship type")); }
+        if rel.canonical_kind() != HYPERLINK { return Err(invalid("Hyperlink ID references a different relationship type")); }
         if rel.mode == "External" { return Ok(Some(rel.target)); }
         let target = self.hyperlinks.package.relationship_target(&self.hyperlinks.owner()?, &rel.target)?;
         Ok(Some(match rel.target.split_once('#') { Some((_, fragment)) => format!("{target}#{fragment}"), None => target }))
@@ -293,12 +266,10 @@ impl Hyperlink {
             let ident = match self.hyperlinks.find_external(&uri, target)? {
                 Some(id) => id,
                 None => match &previous {
-                    Some(rel)
-                        if matches!(rel.kind.as_str(), HYPERLINK | STRICT_HYPERLINK) && rel.mode == "External" && self.hyperlinks.references(&rel.id)? == 1 =>
-                    {
+                    Some(rel) if rel.canonical_kind() == HYPERLINK && rel.mode == "External" && self.hyperlinks.references(&rel.id)? == 1 => {
                         let mut package = self.hyperlinks.package.lock()?;
                         package.remove_relationship(&uri, &rel.id)?;
-                        package.add_relationship(&uri, HYPERLINK, target, "External", Some(&rel.id))?
+                        package.add_relationship(&uri, &rel.kind, target, "External", Some(&rel.id))?
                     }
                     _ => self.hyperlinks.external_relationship(&uri, target)?,
                 },

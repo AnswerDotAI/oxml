@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import pytest
-from oxml import Document, e, Story, compare, namespace_uris, w
+from oxml import Document, e, field, Story, compare, namespace_uris, w
 from oxml.links import Bookmarks
 from corpus_helpers import parts
 
@@ -92,6 +92,11 @@ def test_block_alignment_around_tables_and_container_ends(accept):
     texts = [r.text for r in result.revisions if r.kind in ('ins', 'del') and not r.is_boundary]
     assert {'inserted', 'epsilon'} <= set(texts) and not {'Heading', 'alpha', 'delta'} & set(texts)
     check_endpoint(result, before, after, accept)
+    # Identical paragraphs separated by a table align per segment rather than across barriers.
+    pair_before = document(paragraph(('a', '')), paragraph(('a', '')), table, paragraph(('b', '')))
+    pair_after = document(paragraph(('a', '')), table, paragraph(('a', '')), paragraph(('b', '')))
+    check_endpoint(checked_compare(pair_before, pair_after), pair_before, pair_after, accept)
+    with pytest.raises(NotImplementedError, match='neighbouring paragraph'): compare(document(paragraph(('a', '')), table), document(table), author='Reviewer')
 
 @pytest.mark.parametrize('accept', [False, True])
 def test_table_cells_compare_locally_beside_changed_paragraphs(accept):
@@ -108,6 +113,10 @@ def test_table_cells_compare_locally_beside_changed_paragraphs(accept):
     first = ET.fromstring(result.main.read_bytes()).find(W+'body/'+W+'tbl/'+W+'tr/'+W+'tc/'+W+'p/'+W+'r')
     assert (first.find(W+'rPr/'+W+'b') is not None) == accept
     assert not result.validate()['issues']
+    swapped_before, swapped_after = document(table('one'), table('two')), document(table('two'), table('one'))
+    swapped = checked_compare(swapped_before, swapped_after)
+    swapped.revisions.accept_all() if accept else swapped.revisions.reject_all()
+    assert swapped.story.text == (swapped_after if accept else swapped_before).story.text and not swapped.validate()['issues']
 
 @pytest.mark.parametrize('accept', [False, True])
 def test_hyperlink_targets_and_field_instructions_replace_whole_spans(accept):
@@ -115,7 +124,7 @@ def test_hyperlink_targets_and_field_instructions_replace_whole_spans(accept):
         doc = document(paragraph(('see the ', ''), ('policy', ''), (' now', '')), paragraph(('read the ', ''), (text, '')))
         doc.hyperlinks.add(doc.story.find('policy'), f'https://example.com/{target}')
         doc.hyperlinks.add(doc.story.find(text), 'https://example.com/guide')
-        next(doc.main.xml.elements(w.Body))(e.p(doc.bookmarks.ref('Cap', '1.1', switches)))
+        next(doc.main.xml.elements(w.Body))(e.p(field(f'REF Cap {switches}', '1.1')))
         next(doc.main.xml.elements(w.Body))(paragraph(('keep ', ''), ('link', '')))
         doc.hyperlinks.add(doc.story.find('link'), 'https://example.com/keep')
         return doc

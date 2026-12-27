@@ -1,6 +1,6 @@
-"""Manage bookmarks, cross-reference `REF` fields, and internal or external hyperlinks (`Document.bookmarks`, `Document.hyperlinks`).
+"""Manage bookmarks and internal or external hyperlinks (`Document.bookmarks`, `Document.hyperlinks`).
 
-`Bookmarks.ref` and `Bookmark.ref` emit detached dirty Word `REF` fields, and `Hyperlinks.link` builds a detached `w:hyperlink` while allocating one relationship per external URL.
+`Hyperlinks.link` builds a detached `w:hyperlink` while allocating one relationship per external URL.
 """
 # - order: 9
 # - title: Bookmarks and hyperlinks
@@ -27,9 +27,6 @@ class Bookmarks:
     def add(self, span, name):
         "Wrap `Range` `span` in a new bookmark named `name`."
         return Bookmark(self, self._native.add(span._native, name))
-    def ref(self, name, text=None, switches=''):
-        "Build a detached dirty `REF` field for bookmark `name`, which need not exist yet when `text` supplies the cached result."
-        return Tree(self._native.reference(name, text, switches)).root
 
 class Bookmark:
     "Live view of one `w:bookmarkStart`/`w:bookmarkEnd` pair."
@@ -45,9 +42,6 @@ class Bookmark:
     def remove(self):
         "Remove the bookmark markers while keeping the bookmarked content."
         self._native.remove()
-    def ref(self, text=None, switches=''):
-        r"Build a detached dirty `REF` field showing `text` (default: bookmarked text) with optional switches such as `\w \h`."
-        return Tree(self._native.reference(text, switches)).root
 
 class Hyperlinks:
     "Live hyperlinks in one `Story`, managing external link relationships automatically."
