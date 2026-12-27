@@ -86,13 +86,14 @@ fn dependencies(package: &Package) -> Result<(Dependencies, HashMap<String, Stri
         }
         let mut relationships = Vec::new();
         for rel in package.relationships(&uri)? {
-            if uri == main && rel.kind.ends_with("/hyperlink") { links.insert(rel.id, rel.target); continue; }
+            let kind = package::canonical_relationship_kind(&rel.kind);
+            if uri == main && kind == crate::links::HYPERLINK { links.insert(rel.id, rel.target); continue; }
             if uri == "/" && matches!(
-                rel.kind.as_str(), "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+                kind.as_ref(), "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
                     | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"
             ) { continue; }
             let target = if rel.mode == "External" { rel.target } else { package.relationship_target(&uri, &rel.target)? };
-            relationships.push((if uri == "/" { String::new() } else { rel.id }, rel.kind, target, rel.mode));
+            relationships.push((if uri == "/" { String::new() } else { rel.id }, kind.into_owned(), target, rel.mode));
         }
         relationships.sort();
         result.relationships.insert(uri, relationships);
@@ -147,13 +148,6 @@ fn tokens(doc: &Document, paragraphs: &[usize]) -> Result<String> {
         if neighbour(doc, id, true)?.is_some_and(|next| text::name(doc, next) == Some("p")) { result.push('\n'); }
     }
     Ok(result)
-}
-#[derive(PartialEq, Eq, Hash)]
-enum Block { Paragraph(String), Other(Key) }
-/// Paragraphs align by text, so formatting differences are found after pairing; other blocks align structurally.
-fn block(doc: &Document, id: usize, links: &HashMap<String, String>) -> Result<Block> {
-    Ok(if text::name(doc, id) == Some("p") { Block::Paragraph(text::paragraph(doc, id, View::Current)?.text) }
-    else { Block::Other(key(doc, id, &[], true, None, Some(links))?) })
 }
 /// Aligned paragraph runs of both documents, with the story position where the old run starts.
 struct Region { old: Vec<usize>, new: Vec<usize>, position: usize }
@@ -369,15 +363,6 @@ fn settle_bookmarks(doc: &mut Document, scope: usize, metadata: &mut Metadata) -
     Ok(())
 }
 
-/// Queue a paragraph region; an insertion with no old paragraph goes before `following`, which must be a paragraph.
-fn queue(doc: &Document, rows: &HashMap<usize, &Row>, olds: &[usize], news: &[usize], following: Option<usize>, regions: &mut Vec<Region>) -> Result<()> {
-    if olds.is_empty() && news.is_empty() { return Ok(()); }
-    let anchor = olds.first().copied().or(following).filter(|&id| text::name(doc, id) == Some("p"))
-        .ok_or_else(|| unsupported("Paragraph changes beside tables need a neighbouring paragraph"))?;
-    let position = rows.get(&anchor).map(|row| row.position).ok_or_else(|| Error::Invalid("Paragraph is outside the comparison story".into()))?;
-    regions.push(Region { old: olds.to_vec(), new: news.to_vec(), position });
-    Ok(())
-}
 /// Split a table or row into its content children and the structural keys of everything else.
 fn table_parts(source: &Document, id: usize, content: &str, properties: &[&str]) -> Result<(Vec<Key>, Vec<usize>)> {
     let (mut keys, mut children) = (Vec::new(), Vec::new());
@@ -408,6 +393,36 @@ fn plan_table(doc: &Document, rows: &HashMap<usize, &Row>, old: usize, cx: &Cx, 
     }
     Ok(())
 }
+/// Queue diff regions for paired paragraph-only runs between container barriers.
+fn plan_paragraphs(doc: &Document, rows: &HashMap<usize, &Row>, old: &[usize], cx: &Cx, new: &[usize], regions: &mut Vec<Region>) -> Result<()> {
+    if old.is_empty() && new.is_empty() { return Ok(()); }
+    if old.is_empty() || new.is_empty() { return Err(unsupported("Paragraph changes beside tables need a neighbouring paragraph")); }
+    let revised = cx.revised;
+    let old_keys = old.iter()
+        .map(|id| rows.get(id).map(|row| row.projection.text.as_str()).ok_or_else(|| Error::Invalid("Paragraph is outside the comparison story".into())))
+        .collect::<Result<Vec<_>>>()?;
+    let new_texts = new.iter().map(|&id| Ok(text::paragraph(revised, id, View::Current)?.text)).collect::<Result<Vec<_>>>()?;
+    let new_keys = new_texts.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut ops = myers_diff(&old_keys, &new_keys);
+    // Appending or deleting at the end of a paragraph run changes the preceding equal paragraph's trailing mark, so absorb it.
+    if let [.., prev, last] = ops.as_mut_slice() {
+        if !last.equal && (last.old.is_empty() || last.new.is_empty()) {
+            (prev.old.end, prev.new.end, last.old.start, last.new.start) = (prev.old.end - 1, prev.new.end - 1, last.old.start - 1, last.new.start - 1);
+        }
+    }
+    for op in ops {
+        if op.equal {
+            for (oi, ni) in op.old.zip(op.new) {
+                if key(doc, old[oi], &[], true, None, Some(&cx.links[0]))? != key(revised, new[ni], &[], true, None, Some(&cx.links[1]))? {
+                    regions.push(Region { old: vec![old[oi]], new: vec![new[ni]], position: rows[&old[oi]].position });
+                }
+            }
+        } else {
+            regions.push(Region { old: old[op.old.clone()].to_vec(), new: new[op.new.clone()].to_vec(), position: rows[&old[op.old.start]].position });
+        }
+    }
+    Ok(())
+}
 /// Align the block children of paired containers and queue the paragraph regions to diff, descending into paired tables.
 fn plan(doc: &Document, rows: &HashMap<usize, &Row>, old_parent: usize, cx: &Cx, new_parent: usize, regions: &mut Vec<Region>) -> Result<()> {
     let revised = cx.revised;
@@ -415,54 +430,21 @@ fn plan(doc: &Document, rows: &HashMap<usize, &Row>, old_parent: usize, cx: &Cx,
         source.element_children(parent).map(|ids| ids.filter(|&id| text::name(source, id) != Some("tcPr")).collect::<Vec<_>>())
     };
     let (old, new) = (blocks(doc, old_parent)?, blocks(revised, new_parent)?);
-    let old_keys = old.iter().map(|&id| match rows.get(&id) {
-        Some(row) => Ok(Block::Paragraph(row.projection.text.clone())), None => block(doc, id, &cx.links[0])
-    }).collect::<Result<Vec<_>>>()?;
-    let new_keys = new.iter().map(|&id| block(revised, id, &cx.links[1])).collect::<Result<Vec<_>>>()?;
-    // A change absorbs the equal paragraph before it when that paragraph's trailing separator changed: the mark before
-    // a table or the end of the container is never inserted or deleted, so the change is carried by that paragraph's text.
-    let trailing_p = |source: &Document, list: &[usize], i: usize| list.get(i + 1).is_some_and(|&next| text::name(source, next) == Some("p"));
-    let mut merged: Vec<Opcode> = Vec::new();
-    for mut op in myers_diff(&old_keys, &new_keys) {
-        if !op.equal {
-            if let Some(prev) = merged.last_mut().filter(|p| p.equal && !p.old.is_empty()) {
-                let (oi, ni) = (prev.old.end - 1, prev.new.end - 1);
-                if text::name(doc, old[oi]) == Some("p") && trailing_p(doc, &old, oi) != trailing_p(revised, &new, ni) {
-                    (prev.old.end, prev.new.end, op.old.start, op.new.start) = (oi, ni, oi, ni);
-                    if prev.old.is_empty() { merged.pop(); }
-                }
-            }
-        }
-        merged.push(op);
-    }
-    let table = |source: &Document, id: usize| text::name(source, id) == Some("tbl");
-    for op in &merged {
-        let following = old.get(op.old.end).copied();
-        if op.equal {
-            for (oi, ni) in op.old.clone().zip(op.new.clone()) {
-                if text::name(doc, old[oi]) == Some("p")
-                    && key(doc, old[oi], &[], true, None, Some(&cx.links[0]))? != key(revised, new[ni], &[], true, None, Some(&cx.links[1]))? {
-                        queue(doc, rows, &old[oi..oi + 1], &new[ni..ni + 1], old.get(oi + 1).copied(), regions)?;
-                    }
-            }
-            continue;
-        }
-        // A change mixing paragraphs and tables splits at the tables, which pair in order.
-        let (olds, news) = (&old[op.old.clone()], &new[op.new.clone()]);
-        let old_tables = olds.iter().copied().filter(|&id| table(doc, id)).collect::<Vec<_>>();
-        let new_tables = news.iter().copied().filter(|&id| table(revised, id)).collect::<Vec<_>>();
-        if old_tables.len() != new_tables.len() || olds.iter().any(|&id| !table(doc, id) && text::name(doc, id) != Some("p"))
-            || news.iter().any(|&id| !table(revised, id) && text::name(revised, id) != Some("p")) {
+    let is_barrier = |source: &Document, id: usize| text::name(source, id) != Some("p");
+    let old_barriers = old.iter().copied().filter(|&id| is_barrier(doc, id)).collect::<Vec<_>>();
+    let new_barriers = new.iter().copied().filter(|&id| is_barrier(revised, id)).collect::<Vec<_>>();
+    if old_barriers.len() != new_barriers.len() { return Err(unsupported("Changed opaque body content or section properties are unsupported")); }
+    let (mut old_groups, mut new_groups) = (old.split(|&id| is_barrier(doc, id)), new.split(|&id| is_barrier(revised, id)));
+    for (&left, &right) in old_barriers.iter().zip(&new_barriers) {
+        plan_paragraphs(doc, rows, old_groups.next().unwrap(), cx, new_groups.next().unwrap(), regions)?;
+        if key(doc, left, &[], true, None, Some(&cx.links[0]))? != key(revised, right, &[], true, None, Some(&cx.links[1]))? {
+            if text::name(doc, left) != Some("tbl") || text::name(revised, right) != Some("tbl") {
                 return Err(unsupported("Changed opaque body content or section properties are unsupported"));
             }
-        let (mut old_groups, mut new_groups) = (olds.split(|&id| table(doc, id)), news.split(|&id| table(revised, id)));
-        for (&left, &right) in old_tables.iter().zip(&new_tables) {
-            queue(doc, rows, old_groups.next().unwrap(), new_groups.next().unwrap(), Some(left), regions)?;
             plan_table(doc, rows, left, cx, right, regions)?;
         }
-        queue(doc, rows, old_groups.next().unwrap(), new_groups.next().unwrap(), following, regions)?;
     }
-    Ok(())
+    plan_paragraphs(doc, rows, old_groups.next().unwrap(), cx, new_groups.next().unwrap(), regions)
 }
 pub fn compare_packages(original: &Package, revised: &Package, author: &str, date: Option<&str>) -> Result<Package> {
     let main = original.main_part()?;

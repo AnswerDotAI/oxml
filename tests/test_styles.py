@@ -21,8 +21,10 @@ def test_create_find_apply_styles_with_relocated_part_and_direct_overrides(tmp_p
     before = parts(doc)
     styles = doc.styles
     assert styles.find('Emphasis', 'character').id == 'Emphasis' and styles.find('Absent') is None
-    clause = styles.add('Clause', name='Legal clause', based_on='Normal', paragraph=[e.keepNext()])
-    emphasis = styles.add('ClauseEmphasis', kind='character', based_on='Emphasis', run=[e.i(val='0')])
+    styles_root = doc.part('StyleDefinitionsPart').xml.root
+    styles_root(e.style(e.name(val='Legal clause'), e.basedOn(val='Normal'), e.pPr(e.keepNext()), type='paragraph', styleId='Clause', customStyle='1'))
+    styles_root(e.style(e.name(val='ClauseEmphasis'), e.basedOn(val='Emphasis'), e.rPr(e.i(val='0')), type='character', styleId='ClauseEmphasis', customStyle='1'))
+    clause, emphasis = styles['Clause'], styles['ClauseEmphasis']
     paragraph, run = next(doc.main.xml.elements(w.Paragraph)), next(doc.main.xml.elements(w.Run))
     old_run = ET.fromstring(doc.main.xml.xml.subtree_bytes(run.node_id))
     clause.apply(paragraph)
@@ -46,25 +48,20 @@ def test_create_find_apply_styles_with_relocated_part_and_direct_overrides(tmp_p
     doc.save(path)
     assert Styles(Document.open(path))['Clause'].name == 'Legal clause'
 
-def test_style_creation_collision_and_refusals():
+def test_style_apply_idempotency_and_refusals():
     doc = Document.new()
     doc.package.add_part('/word/styles.xml', 'application/octet-stream', b'occupied')
     paragraph = doc.main.xml.root.children[0](e.p(e.r(e.t('Text'))))
-    styles = Styles(doc)
-    style = styles.add('Body')
+    doc.part('StyleDefinitionsPart', create=True).xml.root(e.style(e.name(val='Body'), type='paragraph', styleId='Body'))
     assert doc.part('StyleDefinitionsPart').uri != '/word/styles.xml'
+    style = Styles(doc)['Body']
     style.apply(paragraph)
     before = doc.bytes()
     style.apply(paragraph)
     assert doc.bytes() == before
-    with pytest.raises(ValueError): styles.add('Body')
-    with pytest.raises(KeyError): styles.add('Child', based_on='Missing')
     with pytest.raises(ValueError): style.apply(paragraph.children[-1])
-    with pytest.raises(ValueError): styles.add('Bad', name='\x00')
     other = Document.new()
     foreign = other.main.xml.root.children[0](e.p())
     with pytest.raises(ValueError): style.apply(foreign)
     assert doc.bytes() == before and doc.package.read_part('/word/styles.xml') == b'occupied'
-    ordered = styles.add('Ordered', kind='character', run=[e.color(val='FF0000'), e.b()])
-    assert [c.qname[1] for c in ordered.element.child(w.StyleRunProperties).children] == ['b', 'color']
     assert not doc.validate()['issues']

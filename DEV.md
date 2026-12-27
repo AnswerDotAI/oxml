@@ -84,7 +84,7 @@ Path saves construct the output, write a temporary file beside the destination, 
 | Input/operation | Explicit limits or refusals |
 | --- | --- |
 | General XML | 32 MiB input/decoded/serialized bytes; depth 256; 1 million allocated nodes including tombstones; 1 MiB attribute; 64 MiB across distinct namespace contexts |
-| OPC control XML | 8 MiB raw/decoded bytes and bounded nesting, plus the generic XML checks |
+| OPC control XML | 8 MiB raw/serialized bytes, plus the generic XML checks |
 | ZIP | 512 MiB archive; 10,000 entries; 256 MiB per payload; 1 GiB total uncompressed |
 | Archive formats | Stored/Deflated only; no encryption, ZIP64, multidisk, prefixed executables, symlinks, overlapping entries or equivalent/unsafe part names |
 
@@ -124,11 +124,11 @@ Author/date metadata is explicit. Dates default to UTC and supplied dates must b
 
 ## Document helpers
 
-`doc.styles` finds and creates styles, then applies references while retaining direct formatting.
+`doc.styles` finds styles and applies references while retaining direct formatting.
 
 `doc.properties` reads and writes core properties by local name (`title`, `creator`, `lastModifiedBy`, `created`, ...), creating the core-properties part and its package relationship on first write without overwriting an occupied filename. Python converts datetimes to strings; Rust owns property names, namespaces and date-type markup. `doc.settings` maps flat values using native schema descriptors: on/off settings read as booleans (a bare element means `True`), while numeric and other settings retain their lexical strings. Setters validate before editing existing elements in place. Complex settings are excluded from the mapping and available through the live `doc.settings.root`. `doc.add_part(name)` creates a fresh declared part of that SDK kind, where `doc.part(name, create=True)` finds or creates the single one; `doc.package.relationship_id(source, target)` is the inverse of `relationship_part`.
 
-Field, REF, detached hyperlink, drawing and footnote-reference factories return native-backed `Element` views. Calling a live parent with one copies its native subtree directly. Embedding one in an `E` expression takes the usual construction-time XML snapshot.
+Field, detached hyperlink, drawing and footnote-reference factories return native-backed `Element` views. Calling a live parent with one copies its native subtree directly. Embedding one in an `E` expression takes the usual construction-time XML snapshot.
 
 `doc.numbering.add([Level(), Level(format='lowerLetter')])` creates a multilevel list. Reuse its instance with `.apply(paragraph, level=...)` to continue it. `.restart(start=...)` copies the instance and adjusts one level before inserting it. This preserves other overrides and leaves the original unchanged.
 
@@ -136,7 +136,7 @@ For custom lists, `doc.numbering.insert(entry)` copies a `w:abstractNum` or `w:n
 
 `Table.add(body, [['Clause', 'Response']], widths=[4000, 4000])` creates a rectangular table. `Table(element)` exposes rows, cells and row/column edits. Use `Story(cell)` for cell text. Structural operations refuse merged, offset or revised grids. Removal refuses cells containing bookmarks or comments.
 
-`doc.bookmarks.add(span, 'clause')` creates a bookmark with `.range` and `.remove()`. `doc.bookmarks.ref(name, text=None, switches='')` creates detached REF markup with a cached result, attachable with `paragraph(doc.bookmarks.ref('cap', '5.1', switches=r'\w \h'))`; the bookmark need not exist yet when `text` is given. `bookmark.ref(...)` is the same for an existing bookmark, defaulting `text` to its text. `field(instr, text, rpr=None)` builds any other simple field the same way, such as `SEQ` or `MERGEFIELD`, with a dirty flag so Word refreshes it. `bookmark_name(text)` turns any text into a Word-legal bookmark name. Bookmarks may enclose fields and other opaque content, since anchors have no width.
+`doc.bookmarks.add(span, 'clause')` creates a bookmark with `.range` and `.remove()`. `field(instr, text, rpr=None)` builds a detached simple field such as `REF`, `SEQ` or `MERGEFIELD`, with a dirty flag so Word refreshes it. `bookmark_name(text)` turns any text into a Word-legal bookmark name. Bookmarks may enclose fields and other opaque content, since anchors have no width.
 
 `doc.hyperlinks.add(span, '#clause')` links existing formatted text to a bookmark. A URL instead creates an external link. Assigning `.target` retargets a link to another URL or `#bookmark`, releasing an unused relationship. `.remove()` unwraps the text and removes unused relationships in the owning part. Hyperlink text remains visible in the story but protected from range edits while wrapped. `doc.hyperlinks.link(target, *children, part_uri=None)` builds a detached hyperlink for content under construction, allocating one relationship per URL and part.
 

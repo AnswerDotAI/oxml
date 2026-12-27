@@ -3,7 +3,7 @@ from pathlib import Path
 from xml.etree.ElementTree import fromstring, tostring
 from zipfile import ZipFile
 import pytest
-from oxml import Document, e, Story, w, bookmark_name
+from oxml import Document, e, field, Story, w, bookmark_name
 from oxml.links import Bookmarks, Hyperlinks
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -65,9 +65,6 @@ def test_bookmark_anchor_ref_and_hyperlink_removal_preserve_formatted_text():
     link = doc.hyperlinks.add(bookmark.range, '#clause')
     assert link.target == '#clause' and link.anchor == 'clause' and link.text == bookmark.range.text == 'beta'
     assert doc.package.relationships(doc.main.uri) == []
-    field = fromstring(bookmark.ref('cached').bytes())
-    assert field.tag == f'{{{W}}}fldSimple' and field.get(f'{{{W}}}instr') == ' REF clause '
-    assert field.get(f'{{{W}}}dirty') == 'true' and ''.join(field.itertext()) == 'cached'
     link.remove()
     runs = fromstring(doc.main.read_bytes()).findall(f'.//{{{W}}}r')
     assert [(r.find(f'{{{W}}}t').text, r.find(f'{{{W}}}rPr')[0].tag) for r in runs] == [
@@ -81,15 +78,11 @@ def test_bookmark_anchor_ref_and_hyperlink_removal_preserve_formatted_text():
     assert doc.story.text == 'alpha beta gamma'
     paragraph = next(doc.main.xml.elements(w.Paragraph))
     clause = doc.bookmarks.add(doc.story.find('alpha'), 'clause')
-    field = paragraph(clause.ref('1.1', switches=r'\w \h'))
-    assert isinstance(field, w.SimpleField) and field.instruction == r' REF clause \w \h ' and next(field.elements(w.Text)).value == '1.1'
+    fld = paragraph(field(r'REF clause \w \h', '1.1'))
+    assert isinstance(fld, w.SimpleField) and fld.instruction == r' REF clause \w \h ' and next(fld.elements(w.Text)).value == '1.1'
     assert doc.bookmarks.add(doc.story.range(0, len(doc.story.text)), 'whole').range.text == 'alpha beta gamma1.1'  # The anchor encloses the field and its cached result.
     doc.story.find('beta').replace('edited beside a field')
     assert doc.story.text == 'alpha edited beside a field gamma1.1' and doc.main.xml.count(w.SimpleField) == 1
-    later = paragraph(doc.bookmarks.ref('later', '2.1'))
-    assert later.instruction == ' REF later ' and next(later.elements(w.Text)).value == '2.1'
-    with pytest.raises(KeyError): doc.bookmarks.ref('later')
-    assert doc.bookmarks.ref('clause').bytes() == clause.ref().bytes()
     next(doc.main.xml.elements(w.Body))(e.p(e.r(e.t('see policy'))))
     url = doc.hyperlinks.add(doc.story.find('policy'), 'https://example.com/v1')
     rid = url.element.attribute(R, 'id')

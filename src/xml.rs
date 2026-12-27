@@ -1,5 +1,5 @@
 //! General ordered XML storage, preflighted edits and deferred serialization. Schema knowledge lives elsewhere.
-use crate::error::{invalid, Error, Result};
+use crate::error::{invalid, unique, Error, Result};
 use crate::schema;
 use pyo3::{prelude::*, types::PyBytes};
 use quick_xml::{encoding::DecodingReader, events::{BytesDecl, BytesStart, Event}, Reader, XmlVersion};
@@ -288,7 +288,7 @@ impl Document {
     /// Parse `data` where `parent` is in scope and insert its nodes at `index`, in place of `replacing`.
     fn insert_fragment(&mut self, parent: Option<usize>, index: usize, data: &[u8], replacing: Option<usize>) -> Result<Vec<usize>> {
         let context = parent.map(|id| self.element(id).map(|e| e.namespaces.clone())).transpose()?;
-        let source = parse_encoded(&decode(data, MAX_BYTES)?.0, "UTF-8", MAX_DEPTH, true, context)?;
+        let source = parse_encoded(&decode(data)?.0, "UTF-8", true, context)?;
         if parent.is_none() {
             // Only a replacement reaches the document level, where one element must remain.
             if source.elements(&source.children).count() != usize::from(replacing == Some(self.root)) {
@@ -344,10 +344,9 @@ impl Document {
     pub fn element_children(&self, id: usize) -> Result<impl DoubleEndedIterator<Item = usize> + '_> { Ok(self.elements(&self.node(id)?.children)) }
     /// The only child with this name, if there is one.
     pub fn unique_child(&self, parent: usize, uri: &str, local: &str) -> Result<Option<usize>> {
-        let mut found = self.element_children(parent)?.filter(|&id| self.live(id).element().is_some_and(|e| e.name.expanded() == (uri, local)));
-        let child = found.next();
-        if found.next().is_some() { return Err(invalid(format!("Multiple {local} elements"))); }
-        Ok(child)
+        unique(
+            self.element_children(parent)?.filter(|&id| self.live(id).element().is_some_and(|e| e.name.expanded() == (uri, local))),
+            format!("Multiple {local} elements"))
     }
     fn elements<'a>(&'a self, ids: &'a [usize]) -> impl DoubleEndedIterator<Item = usize> + 'a {
         ids.iter().copied().filter(|&id| self.live(id).element().is_some())
@@ -594,7 +593,7 @@ fn check_comment(value: &str) -> Result<()> {
     Ok(())
 }
 /// Parse a document, or a sequence of nodes when `fragment` is true; `context` supplies the enclosing element's bindings.
-fn parse_encoded(source: &str, encoding: &str, max_depth: usize, fragment: bool, context: Option<Namespaces>) -> Result<Document> {
+fn parse_encoded(source: &str, encoding: &str, fragment: bool, context: Option<Namespaces>) -> Result<Document> {
     let mut reader = Reader::from_str(source);
     reader.config_mut().check_comments = true;
     let mut doc = Document { nodes: Vec::new(), root: 0, children: Vec::new(), declaration: None, mutation: 0 };
@@ -611,7 +610,7 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize, fragment: bool,
         }
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => {
-                if stack.len() >= max_depth { return Err(invalid(format!("XML exceeds the depth limit of {max_depth}"))); }
+                if stack.len() >= MAX_DEPTH { return Err(invalid(format!("XML exceeds the depth limit of {MAX_DEPTH}"))); }
                 let inherited = match parent { Some(id) => &doc.element(id)?.namespaces, None => &context };
                 let element = Element::parse(start, inherited)?;
                 if !Arc::ptr_eq(inherited, &element.namespaces) { context_bytes += context_size(&element.namespaces); }
@@ -657,20 +656,16 @@ fn parse_encoded(source: &str, encoding: &str, max_depth: usize, fragment: bool,
     Ok(doc)
 }
 /// The decoded text and the encoding it was in.
-fn decode(data: &[u8], max_bytes: usize) -> Result<(String, String)> {
-    if data.len() > max_bytes { return Err(invalid("XML exceeds the input byte limit")); }
+fn decode(data: &[u8]) -> Result<(String, String)> {
+    if data.len() > MAX_BYTES { return Err(invalid("XML exceeds the input byte limit")); }
     let mut decoder = DecodingReader::new(data);
     let mut source = String::new();
-    decoder.by_ref().take((max_bytes + 1) as u64).read_to_string(&mut source).map_err(invalid)?;
-    if source.len() > max_bytes { return Err(invalid("XML exceeds the decoded byte limit")); }
+    decoder.by_ref().take((MAX_BYTES + 1) as u64).read_to_string(&mut source).map_err(invalid)?;
+    if source.len() > MAX_BYTES { return Err(invalid("XML exceeds the decoded byte limit")); }
     check_value(&source)?;
     Ok((source, decoder.encoding().name().into()))
 }
-pub(crate) fn parse_bytes(data: &[u8]) -> Result<Document> { parse_bytes_limited(data, MAX_BYTES, MAX_DEPTH) }
-fn parse_bytes_limited(data: &[u8], max_bytes: usize, max_depth: usize) -> Result<Document> {
-    let (source, encoding) = decode(data, max_bytes)?;
-    parse_encoded(&source, &encoding, max_depth, false, None)
-}
+pub(crate) fn parse_bytes(data: &[u8]) -> Result<Document> { let (source, encoding) = decode(data)?; parse_encoded(&source, &encoding, false, None) }
 
 struct XmlState { document: Document, cached_bytes: Option<Vec<u8>>, revision: u64, live: bool, read_only: bool }
 
@@ -689,9 +684,6 @@ impl Xml {
         Self { state: Arc::new(RwLock::new(XmlState { document, cached_bytes, revision: 0, live: true, read_only: false })) }
     }
     pub fn from_document(document: Document) -> Self { Self::with_bytes(document, None) }
-    pub(crate) fn from_bytes_limited(data: &[u8], max_bytes: usize, max_depth: usize) -> Result<Self> {
-        Ok(Self::with_bytes(parse_bytes_limited(data, max_bytes, max_depth)?, Some(data.to_vec())))
-    }
     pub fn read(&self) -> Result<XmlRead<'_>> {
         let state = self.state.read().map_err(|_| invalid("XML state lock was poisoned"))?;
         if !state.live { return Err(stale()); }
@@ -732,7 +724,7 @@ impl Xml {
 #[pymethods]
 impl Xml {
     #[new]
-    pub fn new(data: &[u8]) -> Result<Self> { Self::from_bytes_limited(data, MAX_BYTES, MAX_DEPTH) }
+    pub fn new(data: &[u8]) -> Result<Self> { Ok(Self::with_bytes(parse_bytes(data)?, Some(data.to_vec()))) }
     #[getter]
     pub fn root(&self) -> Result<usize> { Ok(self.read()?.root) }
     #[getter]

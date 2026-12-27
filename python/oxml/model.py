@@ -7,16 +7,28 @@ Query live nodes with `Tree.elements`, `Tree.count`, `Element.elements`, and `El
 import json, keyword
 from collections import Counter
 from enum import Enum
-from types import MappingProxyType, SimpleNamespace
+from functools import cache
+from types import MappingProxyType
 from fastcore.basics import camel2snake
 from fastcore.xml import XML as _Expression
 from . import _core
 
 __all__ = ['Element', 'Tree', 'Report', 'w', 'namespaces', 'namespace_uris']
 
+class _Namespace:
+    def __init__(self, prefix): self._prefix = prefix
+    def __getattr__(self, name):
+        if name.startswith('_') or not (hit := _core.facade_lookup(self._prefix, name)):
+            raise AttributeError(f'Namespace {self._prefix!r} has no attribute {name!r}')
+        cls = _get_type(hit[1]) if hit[0] else _get_enum(hit[1])
+        setattr(self, name, cls)
+        return cls
+    def __dir__(self): return _core.facade_names(self._prefix)
+    def __repr__(self): return f'namespace({self._prefix!r})'
+
 namespace_uris = _core.namespace_bindings()
-namespaces = {prefix: SimpleNamespace() for prefix in namespace_uris}
-types, enums = {}, {}
+namespaces = {prefix: _Namespace(prefix) for prefix in namespace_uris}
+w = namespaces['w']
 
 def _attr_name(name):
     key = camel2snake(name)
@@ -130,21 +142,23 @@ def _property(name, value_type):
 def _attribute_type(kind):
     if kind in ('BooleanValue', 'OnOffValue'): return bool
     if kind in ('Int16Value', 'Int32Value', 'Int64Value', 'IntegerValue', 'UInt16Value', 'UInt32Value', 'UInt64Value', 'ByteValue', 'SByteValue'): return int
-    if kind.startswith('EnumValue<'): return enums[kind[len('EnumValue<'):-1]]
+    if kind.startswith('EnumValue<'): return _get_enum(kind[len('EnumValue<'):-1])
     return str
 
-for _full_name, _prefix, _name, _members in _core.facade_enums():
-    _cls = enums[_full_name] = Enum(_name, dict(_members), type=str)
-    if _prefix in namespaces: setattr(namespaces[_prefix], _name, _cls)
+@cache
+def _get_enum(full_name):
+    name, members = _core.facade_enum(full_name)
+    return Enum(name, dict(members), type=str)
 
-for _id, _prefix, _name, _is_text, _properties in _core.facade_types():
-    _attrs = {_attr_name(name): _property(name, _attribute_type(kind)) for name, kind in _properties}
-    _attrs.update(type_id=_id, __module__=__name__, __slots__=())
-    if _is_text: _attrs['value'] = _value_property()
-    _cls = types[_id] = type(_name, (Element,), _attrs)
-    if _prefix in namespaces: setattr(namespaces[_prefix], _name, _cls)
-
-w = namespaces['w']
+@cache
+def _get_type(type_id):
+    info = type_id and _core.facade_type(type_id)
+    if not info: return Element
+    name, is_text, props = info
+    attrs = {_attr_name(n): _property(n, _attribute_type(k)) for n, k in props}
+    attrs.update(type_id=type_id, __module__=__name__, __slots__=())
+    if is_text: attrs['value'] = _value_property()
+    return type(name, (Element,), attrs)
 
 class _Definition:
     def __init__(self, native): self._native = native
@@ -159,7 +173,7 @@ class Tree:
         if isinstance(data, _Expression): data = data.bytes()
         self.xml = data if isinstance(data, _core.Xml) else _core.Xml(data)
 
-    def _element(self, index): return types.get(_core.element_type(self.xml, index), Element)(self, index)
+    def _element(self, index): return _get_type(_core.element_type(self.xml, index))(self, index)
     def _elements(self, ids): return [self._element(i) for i in ids if self.xml.is_element(i)]
     @property
     def root(self): return self._element(self.xml.root)

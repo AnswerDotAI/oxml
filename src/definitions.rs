@@ -1,6 +1,6 @@
 //! Explicit styles and numbering. Shared property helpers edit the existing native tree.
 use crate::{
-    error::{invalid, unsupported, Error, Result}, package::Package, package_schema, schema, text::{self, name, unique_child, W},
+    error::{invalid, unique, unsupported, Error, Result}, package::Package, package_schema, schema, text::{self, name, unique_child, W},
     xml::{self, Document, NodeKind, Xml}
 };
 use pyo3::prelude::*;
@@ -67,8 +67,8 @@ fn style_target(kind: &str) -> Result<(&str, &str, &str)> {
     }
 }
 fn style_lookup(doc: &Document, style_id: &str) -> Result<usize> {
-    let found: Vec<_> = children(doc, doc.root, "style")?.filter(|&id| word_attribute(doc, id, "styleId") == Some(style_id)).collect();
-    match found.as_slice() { [id] => Ok(*id), [] => Err(Error::Missing(style_id.into())), _ => Err(invalid("Multiple style IDs")) }
+    unique(children(doc, doc.root, "style")?.filter(|&id| word_attribute(doc, id, "styleId") == Some(style_id)), "Multiple style IDs")?
+        .ok_or_else(|| Error::Missing(style_id.into()))
 }
 #[pyclass(module = "oxml._core")]
 pub struct Style { package: Package, #[pyo3(get)] pub xml: Xml, #[pyo3(get)] pub node_id: usize }
@@ -134,41 +134,6 @@ pub fn style_find(package: &Package, display_name: &str, kind: Option<&str>) -> 
         found
     };
     Ok(node_id.map(|node_id| Style { package: package.clone(), xml, node_id }))
-}
-#[pyfunction]
-#[pyo3(signature=(package, style_id, display_name, kind, based_on, paragraph, run))]
-pub fn style_add(
-    package: &Package, style_id: &str, display_name: Option<&str>, kind: &str, based_on: Option<&str>, paragraph: Vec<Vec<u8>>, run: Vec<Vec<u8>>
-) -> Result<Style> {
-    if style_id.is_empty() { return Err(invalid("style_id requires a nonempty string")); }
-    style_target(kind)?;
-    let existing = part_xml(package, "StyleDefinitionsPart", false)?;
-    if let Some(xml) = &existing {
-        let doc = xml.read()?;
-        if children(&doc, doc.root, "style")?.any(|id| word_attribute(&doc, id, "styleId") == Some(style_id)) {
-            return Err(invalid("Style ID already exists"));
-        }
-        if let Some(base) = based_on {
-            if style_kind(&doc, style_lookup(&doc, base)?) != kind { return Err(invalid("Base style must have the same kind")); }
-        }
-    } else if let Some(base) = based_on { return Err(Error::Missing(base.into())); }
-    if kind == "character" && !paragraph.is_empty() { return Err(invalid("Character styles cannot have paragraph properties")); }
-    let mut source = Document::from_element(text::word_element("style"));
-    let root = source.root;
-    for (attr, value) in [("type", kind), ("styleId", style_id), ("customStyle", "1")] { set_word_attribute(&mut source, root, attr, value)?; }
-    append_value(&mut source, root, "name", display_name.unwrap_or(style_id))?;
-    if let Some(base) = based_on { append_value(&mut source, root, "basedOn", base)?; }
-    for (local, fragments) in [("pPr", paragraph), ("rPr", run)] {
-        if fragments.is_empty() { continue; }
-        let parent = append(&mut source, root, local)?;
-        for bytes in fragments {
-            let child = xml::parse_bytes(&bytes)?;
-            source.import(&child, child.root, Some(parent))?;
-        }
-    }
-    let xml = match existing { Some(xml) => xml, None => part_xml(package, "StyleDefinitionsPart", true)?.unwrap() };
-    let node_id = xml.edit(|doc| doc.attach_document(doc.root, &source, None))?;
-    Ok(Style { package: package.clone(), xml, node_id })
 }
 
 #[derive(Clone)]

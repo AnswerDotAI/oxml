@@ -2,7 +2,7 @@
 use crate::{error::{invalid, unsupported, Result}, schema, text::{self, *}, xml, xml::{Document, NodeKind, Xml}};
 use chrono::{DateTime, SecondsFormat, Utc};
 use pyo3::prelude::*;
-use std::{collections::{HashMap, HashSet}, time::SystemTime};
+use std::{collections::HashSet, time::SystemTime};
 
 pub fn timestamp(date: Option<&str>) -> Result<String> {
     let date = match date {
@@ -177,25 +177,25 @@ fn checked_apply(doc: &mut Document, id: usize, action: Action, accept: bool) ->
     }
 }
 pub fn apply(doc: &mut Document, id: usize, accept: bool) -> Result<()> { let action = check(doc, id, None)?; checked_apply(doc, id, action, accept) }
-fn collect_with_successors(doc: &Document, scope: usize) -> Result<(Vec<usize>, HashMap<usize, usize>)> {
-    fn visit(doc: &Document, id: usize, revisions: &mut Vec<usize>, successors: &mut HashMap<usize, usize>) -> Result<()> {
-        if revision_name(doc, id).is_some() { revisions.push(id); return Ok(()); }
+fn collect_with_successors(doc: &Document, scope: usize) -> Result<Vec<(usize, Option<usize>)>> {
+    fn visit(doc: &Document, id: usize, following: Option<usize>, revisions: &mut Vec<(usize, Option<usize>)>) -> Result<()> {
+        if revision_name(doc, id).is_some() { revisions.push((id, following)); return Ok(()); }
         let mut children = doc.element_children(id)?.peekable();
         while let Some(child) = children.next() {
-            if name(doc, child) == Some("p") { if let Some(&next) = children.peek() { successors.insert(child, next); } }
-            visit(doc, child, revisions, successors)?;
+            let next = if name(doc, child) == Some("p") { children.peek().copied() } else { following };
+            visit(doc, child, next, revisions)?;
         }
         Ok(())
     }
-    let (mut revisions, mut successors) = (Vec::new(), HashMap::new());
-    visit(doc, scope, &mut revisions, &mut successors)?;
-    Ok((revisions, successors))
+    let mut revisions = Vec::new();
+    visit(doc, scope, None, &mut revisions)?;
+    Ok(revisions)
 }
-pub fn collect(doc: &Document, scope: usize) -> Result<Vec<usize>> { collect_with_successors(doc, scope).map(|v| v.0) }
+pub fn collect(doc: &Document, scope: usize) -> Result<Vec<usize>> { Ok(collect_with_successors(doc, scope)?.into_iter().map(|(id, _)| id).collect()) }
 pub fn apply_all(doc: &mut Document, scope: usize, accept: bool) -> Result<usize> {
-    let (ids, successors) = collect_with_successors(doc, scope)?;
-    let actions = ids.iter().map(|&id| check(doc, id, boundary_paragraph(doc, id).and_then(|p| successors.get(&p).copied()))).collect::<Result<Vec<_>>>()?;
-    for (&id, action) in ids.iter().zip(actions) { checked_apply(doc, id, action, accept)?; }
+    let ids = collect_with_successors(doc, scope)?;
+    let actions = ids.iter().map(|&(id, following)| check(doc, id, following)).collect::<Result<Vec<_>>>()?;
+    for (&(id, _), action) in ids.iter().zip(actions) { checked_apply(doc, id, action, accept)?; }
     Ok(ids.len())
 }
 pub fn revision_text(doc: &Document, id: usize) -> Result<String> {

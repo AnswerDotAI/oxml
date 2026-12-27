@@ -1,8 +1,7 @@
-"Find, create, and apply paragraph, character, and table styles without stripping direct formatting (`Document.styles`)."
+"Find and apply paragraph, character, and table styles without stripping direct formatting (`Document.styles`)."
 # - order: 6
 # - title: Styles
 from . import _core
-from .build import _bytes
 from .model import _Definition
 
 __all__ = ['Styles', 'Style']
@@ -16,10 +15,6 @@ class Styles:
         "Find a style by stored display `name` (optionally filtered by `kind`: `'paragraph'`, `'character'`, or `'table'`), or return `None`."
         result = _core.style_find(self.doc.package._native, name, kind)
         return None if result is None else Style(result)
-    def add(self, style_id, *, name=None, kind='paragraph', based_on=None, paragraph=(), run=()):
-        "Register a `'paragraph'`, `'character'`, or `'table'` style with detached `w:pPr`/`w:rPr` child expressions."
-        return Style(_core.style_add(self.doc.package._native, style_id, name, kind, based_on,
-            [_bytes(p) for p in paragraph], [_bytes(r) for r in run]))
 
 class Style(_Definition):
     "Live handle to one style definition in `styles.xml`."

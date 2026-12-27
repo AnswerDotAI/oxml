@@ -5,6 +5,7 @@ from pathlib import Path
 from struct import pack_into, unpack_from
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 import pytest
+from oxml import Document, compare, e, import_content, w
 from oxml._core import Package
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -80,6 +81,31 @@ def test_main_discovery_uses_relationship_not_filename(strict):
     assert package.bytes() == result.getvalue()
 
 
+def test_strict_relationship_uris_work_across_parts_import_and_compare():
+    guid = '{11111111-1111-1111-1111-111111111111}'
+    src = Document.new()
+    src.part('StyleDefinitionsPart', create=True).xml.root(e.style(e.name(val='Note'), type='paragraph', styleId='Note'))
+    p = next(src.main.xml.elements(w.Body))(e.p(src.hyperlinks.link('https://example.org/strict', e.r(e.t('Link')))))
+    src.styles['Note'].apply(p)
+    src.set_custom_xml(guid, b'<a/>')
+    other = Document.from_bytes(src.bytes())
+    next(iter(other.hyperlinks)).target = 'https://example.org/updated'
+    src.package.add_part('/docProps/app.xml', 'application/vnd.openxmlformats-officedocument.extended-properties+xml', b'<Properties/>')
+    src.package.add_relationship('/', 'http://purl.oclc.org/ooxml/officeDocument/relationships/extended-properties', 'docProps/app.xml')
+    raw = src.bytes()
+    old, new = b'http://schemas.openxmlformats.org/officeDocument/2006/relationships/', b'http://purl.oclc.org/ooxml/officeDocument/relationships/'
+    strict = rewrite(raw, [(n, v.replace(old, new)) for n, v in entries(raw).items() if n.endswith('.rels')])
+    doc, dst = Document.from_bytes(strict), Document.new()
+    assert doc.styles['Note'].name == 'Note' and next(iter(doc.hyperlinks)).target == 'https://example.org/strict'
+    import_content(doc, [next(doc.main.xml.elements(w.Paragraph))], dst, next(dst.main.xml.elements(w.Body)))
+    assert dst.styles['Note'].name == 'Note' and next(iter(dst.hyperlinks)).target == 'https://example.org/strict'
+    assert list(compare(doc, other, author='A').revisions)
+    updated = doc.set_custom_xml(guid, b'<b/>')
+    assert updated.uri == '/customXml/item1.xml' and updated.read_bytes() == b'<b/>'
+    next(iter(doc.hyperlinks)).target = 'https://example.org/updated'
+    assert any(r['type'] == new.decode() + 'hyperlink' for r in doc.package.relationships(doc.package.main_part))
+
+
 def test_relationship_scopes_removal_and_metadata_preservation():
     original = Package.new().bytes()
     ct = entries(original)['[Content_Types].xml'].replace(b'</Types>', b'<!--keep--><?retain data?><x:extra xmlns:x="urn:opaque">A &amp; B</x:extra></Types>')
@@ -148,7 +174,7 @@ def test_utf16_opc_metadata_rewrites_as_utf8():
 
 @pytest.mark.parametrize('kind, match', [
     ('misplaced_declaration', None), ('bad_name', None), ('literal_angle', None),
-    ('unseparated_attributes', None), ('encoding_mismatch', None), ('too_deep', 'depth limit of 129')])
+    ('unseparated_attributes', None), ('encoding_mismatch', None), ('too_deep', 'depth limit of 256')])
 def test_malformed_control_xml_is_refused(kind, match):
     original = Package.new().bytes()
     ct = entries(original)['[Content_Types].xml']
@@ -158,7 +184,7 @@ def test_malformed_control_xml_is_refused(kind, match):
         'literal_angle': ct.replace(b'<Types ', b'<Types extra="a<b" '),
         'unseparated_attributes': ct.replace(b'<Types ', b'<Types a="1"b="2" '),
         'encoding_mismatch': b'<?xml version="1.0" encoding="UTF-16"?>' + ct,
-        'too_deep': ct.replace(b'</Types>', b'<x:a xmlns:x="urn:x">' * 129 + b'</x:a>' * 129 + b'</Types>'),
+        'too_deep': ct.replace(b'</Types>', b'<x:a xmlns:x="urn:x">' * 256 + b'</x:a>' * 256 + b'</Types>'),
     }[kind]
     with pytest.raises(ValueError, match=match): Package(rewrite(original, [('[Content_Types].xml', malformed)]))
 

@@ -4,7 +4,6 @@ import json
 from zipfile import ZipFile
 import pytest
 from oxml import Tree, namespaces, w
-from oxml.model import types
 
 metadata = json.loads((Path(__file__).parents[1]/'schema/metadata.json').read_text())
 
@@ -12,7 +11,7 @@ def test_symex_holdout_typing_preservation_and_binary_length():
     with ZipFile(Path(__file__).parent/'fixtures/sdk/Of16-10-SymEx.docx') as z: source = z.read('word/document.xml')
     original = Tree(source)
     cls = namespaces['w16se'].SymEx
-    assert types[cls.type_id] is cls and not list(original.elements(cls))
+    assert cls.type_id == 'w16se:CT_SymEx/w16se:symEx' and not list(original.elements(cls))
     assert next(original.elements(w.Run)).children[0].type_id is None
     report = original.validate()
     assert any(r['reason'] == 'ignorable-unknown' for r in report['coverage']['skipped_regions'])

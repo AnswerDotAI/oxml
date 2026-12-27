@@ -1,8 +1,8 @@
 //! Imported part declarations: discovery, creation, stories and package validation.
 use crate::definitions::children;
-use crate::error::{invalid, unsupported, Result};
+use crate::error::{invalid, unique, unsupported, Result};
 use crate::package::{Package, PackageData, Part, Relationship};
-use crate::schema::{analyze_tree, arr, available, check_target, expanded, prefix_of, reference_parts, s, schema, Report};
+use crate::schema::{analyze_tree, arr, available, check_target, expanded, prefix_of, rank, reference_parts, s, schema, Report};
 use crate::xml::{Document, Element, Xml};
 use pyo3::prelude::*;
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ type RootName = (&'static str, &'static str);
 #[derive(Default)]
 struct PartIndex {
     roots: HashMap<&'static str, Option<RootName>>, rules: HashMap<&'static str, PartRules>,
-    by_types: HashMap<(&'static str, &'static str), Option<&'static str>>, empty: PartRules
+    by_types: HashMap<(&'static str, &'static str), Option<&'static str>>, known_kinds: HashMap<&'static str, u8>, empty: PartRules
 }
 fn part_index() -> &'static PartIndex {
     static INDEX: OnceLock<PartIndex> = OnceLock::new();
@@ -32,6 +32,9 @@ fn part_index() -> &'static PartIndex {
             else { roots.get(local).filter(|names| names.len() == 1).and_then(|names| names.iter().next().copied()) };
             index.roots.insert(name, root);
             index.by_types.entry((s(&info["RelationshipType"]), s(&info["ContentType"]))).and_modify(|slot| *slot = None).or_insert(Some(name));
+            if let Some(version) = rank(s(&info["Version"])) {
+                index.known_kinds.entry(s(&info["RelationshipType"])).and_modify(|v| *v = (*v).min(version)).or_insert(version);
+            }
             index.rules.insert(name, arr(&info["Children"]).iter().filter_map(|rule| {
                 let info = part(rule["Name"].as_str());
                 info["RelationshipType"].as_str().map(|kind| (kind, (rule, info)))
@@ -48,9 +51,8 @@ pub fn part_root(name: &str) -> Result<RootName> {
 /// The one part that `source` relates to as the declared part `name`, with its checked XML. `create` adds a missing part.
 pub(crate) fn related_part(package: &mut PackageData, source: &str, name: &str, root: Result<RootName>, create: bool) -> Result<Option<(String, Xml)>> {
     let info = part(Some(name));
-    let mut relations = package.relationships(source)?.into_iter().filter(|r| r.kind == s(&info["RelationshipType"]));
-    let relation = relations.next();
-    if relations.next().is_some() { return Err(invalid(format!("Ambiguous {name} relationship"))); }
+    let relation = unique(
+        package.relationships(source)?.into_iter().filter(|r| r.canonical_kind() == s(&info["RelationshipType"])), format!("Ambiguous {name} relationship"))?;
     if relation.is_none() && !create { return Ok(None); }
     let root = root?;
     let uri = match relation {
@@ -94,10 +96,7 @@ fn related_parts(package: &mut PackageData) -> Result<Vec<Entry>> {
             Vec::new()
         });
         for mut relationship in relationships {
-            const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
-            if let Some(suffix) = relationship.kind.strip_prefix(STRICT) {
-                relationship.kind = format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{suffix}");
-            }
+            relationship.kind = relationship.canonical_kind().into_owned();
             let mut name = rules(name).get(relationship.kind.as_str()).and_then(|(_, info)| info["Name"].as_str());
             let (mut uri, mut unresolved) = (None, None);
             if relationship.mode != "External" {
@@ -174,7 +173,7 @@ impl Validation<'_> {
         self.issue(entry, rule, "readable internal relationships", detail);
     }
     /// Check which parts `entry` relates to, how many of each kind, and their content types.
-    fn check_relationships(&mut self, package: &mut PackageData, entry: &Entry) -> Result<()> {
+    fn check_relationships(&mut self, package: &mut PackageData, entry: &Entry) {
         if let Some(error) = &entry.unreadable { self.unread(entry, "relationship-xml", json!({"part_uri":entry.uri,"error":error})); }
         for rel in &entry.relationships {
             let (relationship, Some(error)) = (&rel.relationship, &rel.unresolved) else { continue };
@@ -187,8 +186,7 @@ impl Validation<'_> {
             let actual = package.content_type(uri);
             let rule_info = rules.get(kind);
             if rule_info.is_none() {
-                let known =
-                    schema()["parts"].as_object().unwrap().values().any(|i| s(&i["RelationshipType"]) == kind && available(s(&i["Version"]), self.target));
+                let known = part_index().known_kinds.get(kind).is_some_and(|&min| Some(min) <= rank(self.target));
                 if let Some(name) = entry.name.filter(|_| known) {
                     self.issue(entry, "part-not-allowed", format!("a permitted {name} relationship"), rel.value());
                 }
@@ -211,7 +209,6 @@ impl Validation<'_> {
             if count > 1 && rule["MaxOccursGreatThanOne"] != true { self.issue(entry, "part-cardinality", format!("at most one {kind}"), count); }
             if count == 0 && rule["MinOccursIsNonZero"] == true { self.issue(entry, "part-required", format!("at least one {kind}"), count); }
         }
-        Ok(())
     }
     /// The part's XML, or `None` when it has none to check.
     fn load(&mut self, package: &mut PackageData, entry: &Entry) -> Result<Option<Xml>> {
@@ -244,7 +241,7 @@ pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
     check_target(target)?;
     let entries = related_parts(package)?;
     let mut validation = Validation { target, report: Report::default(), incomplete: Vec::new(), invalid_parts: HashSet::new() };
-    for entry in &entries { validation.check_relationships(package, entry)?; }
+    for entry in &entries { validation.check_relationships(package, entry); }
     let mut parts = Vec::new();
     for entry in &entries { if let Some(xml) = validation.load(package, entry)? { parts.push((entry, xml)); } }
     let Validation { mut report, mut incomplete, invalid_parts, .. } = validation;

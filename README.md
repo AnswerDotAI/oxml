@@ -74,10 +74,10 @@ Editing inside an existing revision requires accepting or rejecting it first. Ta
 
 ## Styles, lists, tables and links
 
-* `doc.styles` finds, creates and applies paragraph, character and table styles without replacing direct formatting.
+* `doc.styles` finds and applies paragraph, character and table styles without replacing direct formatting.
 * `doc.numbering` creates multilevel lists and controls continuation or restart.
 * `Table.add(...)` creates rectangular tables. `Table(element)` provides row and column edits. Structural edits do not support merged, offset or revised grids.
-* `doc.bookmarks` creates, finds and removes bookmarks and builds REF fields with optional switches.
+* `doc.bookmarks` creates, finds and removes bookmarks.
 * `doc.hyperlinks` adds and removes internal or external links, and retargets them through `link.target` while retaining the text's formatting. Linked text is protected from range edits until the link is removed. `doc.hyperlinks.link(url, *runs)` builds a detached link while constructing content.
 * `part.add_image(bytes)` embeds a picture and returns detached drawing markup for a run, sized from the image itself unless given EMU extents.
 * `doc.footnotes` creates footnotes from text or block expressions, marks them after live text or through a detached reference run, and removes them with their references.
