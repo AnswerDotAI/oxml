@@ -152,7 +152,7 @@ def _check_references(typ, obj, types, simple):
             if (kind := validator.get('Type')) and kind not in simple: unknown(typ['source'], 'unknown_validator_simple_type', kind)
 
 def _types(schemas, typed_ns, typed, simple):
-    types, local, classes = {}, {}, {}
+    types, local = {}, {}
     for path, schema in schemas.items():
         for i, obj in enumerate(schema.get('Types', [])):
             name = obj['Name']
@@ -162,15 +162,13 @@ def _types(schemas, typed_ns, typed, simple):
             tag, qname = name.split('/', 1)
             ns = typed_ns.get((qname or tag).partition(':')[0])
             cls = typed.get(name, {}).get('ClassName', obj.get('ClassName'))
-            classes[ns, cls] = name
             types[name] = dict(raw=obj, class_name=cls, namespace=ns, qname=qname, source=location,
                 is_abstract=obj.get('IsAbstract', False), version=obj.get('Version', 'Office2007'), validators=obj.get('Validators', []))
 
     order = TopologicalSorter()
     for name, typ in types.items():
         base = typ['raw'].get('BaseClass')
-        key = tuple(base.rsplit('.', 1)) if base and '.' in base else (typ['namespace'], base)
-        parent = local.get((typ['source']['path'], base)) or classes.get(key)
+        parent = local.get((typ['source']['path'], base))
         typ.update(base=parent, unresolved_base=base if not parent and base not in ENGINE_BASES else None)
         if parent: order.add(name, parent)
         else: order.add(name)

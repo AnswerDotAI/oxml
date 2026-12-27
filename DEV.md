@@ -55,7 +55,7 @@ An SDK property with the same name as a Python keyword or an `Element` member ha
 
 ## Editing and preservation contracts
 
-`Tree.xml` is the native mutable editor. `root`, `document_children()`, `children(id)` and `parent(id)` expose ordered node identities. `node(id)` returns a JSON snapshot whose `children` includes IDs for elements, text, comments and processing instructions. `Element.children` filters these to element views.
+`Tree.xml` is the native mutable editor. `root`, `children(id)` and `parent(id)` expose ordered node identities. `node(id)` returns a JSON snapshot whose `children` includes IDs for elements, text, comments and processing instructions. `Element.children` filters these to element views.
 
 `set_text`, expanded-name `set_attribute`/`remove_attribute`, `rename`, `declare_namespace`, insertion, `delete`, `replace_node`, `copy` and `move_node` all operate on the same tree. Python structural methods use indexes into the full XML child-node sequence.
 

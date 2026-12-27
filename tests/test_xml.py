@@ -19,7 +19,6 @@ def test_noop_bytes_ordered_content_and_stable_edits():
     xml = Xml(original)
     root, text, opaque, inner = elements(xml)
     assert xml.bytes() == original
-    assert [node(xml, id)['kind'] for id in xml.document_children()] == ['pi', 'element', 'comment']
     assert rows(xml)[1]['text'] == 'before & after'
     assert rows(xml)[0]['content'][2:4] == [['comment', 'keep'], ['pi', ['custom', 'data']]]
     assert rows(xml)[2]['content'] == [['text', 'left'], ['element', inner], ['text', 'right']]
@@ -39,8 +38,6 @@ def test_utf16_decoding_and_declared_utf8_serialization(encoding, bom):
     original = bom + '<?xml version="1.0" encoding="UTF-16"?><r a="old">café😀</r>'.encode(encoding)
     xml = Xml(original)
     assert xml.bytes() == original
-    assert 'encoding="UTF-8"' in xml.document_text()
-    assert xml.bytes() == original  # Read-only serialization does not dirty the original.
     xml.set_attribute(xml.root, '', 'a', 'tab\tline\nreturn\r<&"\'')
     assert 'encoding="UTF-8"' in xml.bytes().decode()
     assert rows(Xml(xml.bytes()))[0]['attributes'][0][2] == 'tab\tline\nreturn\r<&"\''
@@ -104,10 +101,7 @@ def test_named_edits_and_ordered_text_comment_pi_nodes():
     xml.rename(t, '', 'renamed')
     xml.remove_attribute(t, 'new', 'a')
     xml.declare_namespace(t, 'opaque', 'opaque-values')
-    txt = xml.insert_text(t, 0, 'left')
-    comment = xml.insert_comment(t, 1, 'keep')
-    pi = xml.insert_pi(t, 2, 'custom', 'data')
-    tail = xml.insert_text(t, 3, 'right')
+    txt, comment, pi, tail = xml.insert_xml(t, 0, b'left<!--keep--><?custom data?>right')
     xml.set_text(txt, 'changed')
     xml.set_text(comment, 'edited')
     assert xml.children(t) == [txt, comment, pi, tail]
@@ -134,14 +128,12 @@ def test_refused_edits_are_atomic():
              lambda: xml.set_text(a, 'lost'), lambda: xml.delete(root), lambda: xml.move_node(a, c, 0),
              lambda: xml.declare_namespace(root, '', 'changed'), lambda: xml.insert_xml(a, 0, b'<broken>'),
              lambda: xml.replace_node(c, b'<p:unbound/>'), lambda: xml.replace_node(root, b'<a/><b/>'),
-             lambda: xml.insert_comment(a, 0, 'bad--comment'), lambda: xml.insert_pi(a, 0, 'xml', 'data'),
-             lambda: xml.insert_pi(a, 0, 'p', 'bad?>'), lambda: xml.insert_pi(a, 0, 'a:b', 'data'),
              lambda: xml.replace_node(root, b'<r/><![CDATA[   ]]>'), lambda: xml.replace_node(root, b'<r/>&#x20;'), lambda: xml.replace(b'<broken>')]
     for edit in edits:
         with pytest.raises(ValueError): edit()
         assert xml.bytes() == original and xml.revision == 0 and elements(xml) == [root, a, c, b]
     with pytest.raises(ReferenceError): xml.set_text(999, 'missing')
-    with pytest.raises(IndexError): xml.insert_text(a, 999, 'missing')
+    with pytest.raises(IndexError): xml.insert_xml(a, 999, b'missing')
     assert xml.bytes() == original and xml.revision == 0
 
 
@@ -195,11 +187,6 @@ def test_processing_instruction_payload_whitespace_and_unicode_names():
     assert rows(xml)[0]['qname'] == ['urn:名', '根']
     pi, = xml.children(xml.root)
     assert node(xml, pi)['text'] == ' data\nmore'
-    comment = xml.insert_comment(xml.root, 1, 'a\r\nb\rc')
-    added = xml.insert_pi(xml.root, 2, 'p', ' leading\r\nspace')
-    assert node(xml, comment)['text'] == 'a\nb\nc'
-    assert node(xml, added)['text'] == ' leading\nspace'
-    assert rows(Xml(xml.bytes()))[0]['content'] == rows(xml)[0]['content']
 
 
 def test_resource_limits_apply_to_inputs_and_structural_edits():

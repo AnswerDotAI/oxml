@@ -740,7 +740,6 @@ impl Xml {
     pub fn same_state(&self, other: &Xml) -> bool { Arc::ptr_eq(&self.state, &other.state) }
     fn bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &py.detach(|| self.to_bytes())?)) }
     fn subtree_bytes<'py>(&self, py: Python<'py>, id: usize) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &py.detach(|| self.subtree(id))?)) }
-    pub fn document_text(&self) -> Result<String> { self.read()?.serialize() }
     pub fn node(&self, id: usize) -> Result<String> { Ok(self.read()?.row(id)?.to_string()) }
     pub fn is_element(&self, id: usize) -> Result<bool> { Ok(self.read()?.node(id)?.element().is_some()) }
     pub fn text(&self, id: usize) -> Result<String> {
@@ -757,7 +756,6 @@ impl Xml {
         Ok(self.read()?.element(id)?.attribute(uri, local).map(str::to_owned))
     }
     pub fn element_ids(&self) -> Result<Vec<usize>> { Ok(self.read()?.element_ids()) }
-    pub fn document_children(&self) -> Result<Vec<usize>> { Ok(self.read()?.children.clone()) }
     pub fn children(&self, id: usize) -> Result<Vec<usize>> { Ok(self.read()?.node(id)?.children.clone()) }
     pub fn child_count(&self, id: usize) -> Result<usize> { Ok(self.read()?.node(id)?.children.len()) }
     pub fn element_children(&self, id: usize) -> Result<Vec<usize>> {
@@ -788,22 +786,6 @@ impl Xml {
     pub fn attach_element(&self, parent: usize, source: &Xml, id: usize, index: Option<usize>) -> Result<usize> {
         let source = source.read()?.subtree(id)?;
         self.attach_document(parent, &source, index)
-    }
-    pub fn insert_text(&self, parent: usize, index: usize, value: &str) -> Result<usize> {
-        self.edit(|doc| { check_value(value)?; doc.insert_kind(parent, index, NodeKind::Text(value.into())) })
-    }
-    pub fn insert_comment(&self, parent: usize, index: usize, value: &str) -> Result<usize> {
-        self.edit(|doc| {
-            check_comment(value)?;
-            doc.insert_kind(parent, index, NodeKind::Comment(normalize_eols(value)))
-        })
-    }
-    #[pyo3(signature=(parent, index, target, value=""))]
-    pub fn insert_pi(&self, parent: usize, index: usize, target: &str, value: &str) -> Result<usize> {
-        self.edit(|doc| {
-            check_pi(target, value)?;
-            doc.insert_kind(parent, index, NodeKind::Pi { target: target.into(), value: normalize_eols(value) })
-        })
     }
     pub fn delete(&self, id: usize) -> Result<()> { self.edit(|doc| doc.remove(id)) }
     pub fn replace_node(&self, id: usize, data: &[u8]) -> Result<Vec<usize>> {
