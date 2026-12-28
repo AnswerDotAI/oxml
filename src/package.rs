@@ -656,6 +656,8 @@ impl PackageData {
     }
 }
 
+/// Low-level OPC ZIP container owning parts, content types, and relationships.
+///
 /// The package retains every loaded XML part; cloned handles never copy document state.
 #[derive(Clone)]
 #[pyclass(module = "oxml._core", from_py_object)]
@@ -700,6 +702,8 @@ impl Package {
     pub fn add_part(&self, uri: &str, content_type: &str, data: &[u8]) -> Result<Part> { self.lock()?.add_part(uri, content_type, data)?; self.part(uri) }
     pub fn replace_part(&self, uri: &str, data: &[u8]) -> Result<Part> { self.lock()?.replace_part(uri, data)?; self.part(uri) }
     pub fn remove_part(&self, uri: &str) -> Result<()> { self.lock()?.remove_part(uri) }
+    /// Return relationships for `source_uri` (`/` for package-level relationships).
+    #[pyo3(signature = (source_uri="/"))]
     fn relationships<'py>(&self, py: Python<'py>, source_uri: &str) -> PyResult<Bound<'py, PyList>> {
         let result = PyList::empty(py);
         for rel in self.lock()?.relationships(source_uri)? {
@@ -716,6 +720,7 @@ impl Package {
         self.lock()?.relationship_part(source_uri, relationship_id)
     }
     pub fn relationship_target(&self, source_uri: &str, target: &str) -> Result<String> { self.lock()?.relationship_target(source_uri, target) }
+    /// Add an internal or external relationship from `source_uri` to `target` and return its ID.
     #[pyo3(signature = (source_uri, relationship_type, target, target_mode="Internal", relationship_id=None))]
     pub fn add_relationship(
         &self, source_uri: &str, relationship_type: &str, target: &str, target_mode: &str, relationship_id: Option<&str>) -> Result<String> {
@@ -729,9 +734,11 @@ impl Package {
         self.part(&uri)
     }
     fn bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &py.detach(|| self.to_bytes())?)) }
+    #[pyo3(name = "_save")]
     pub fn save(&self, path: &str) -> Result<()> { self.lock()?.save(Path::new(path)) }
 }
 
+/// Live handle to one part inside an Open XML `Package`.
 #[derive(Clone)]
 #[pyclass(module = "oxml._core", from_py_object)]
 pub struct Part { package: Package, uri: String, generation: u64 }
@@ -750,11 +757,11 @@ impl Part {
     pub fn uri(&self) -> &str { &self.uri }
     #[getter]
     pub fn content_type(&self) -> Result<String> { self.check()?.content_type(&self.uri) }
-    #[getter]
+    #[getter(_xml)]
     pub fn xml(&self) -> Result<Xml> { self.check()?.load_xml(&self.uri) }
     fn read_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &self.check()?.data(&self.uri)?)) }
     pub fn replace(&self, data: &[u8]) -> Result<Part> { self.check()?.replace_part(&self.uri, data)?; self.package.part(&self.uri) }
-    #[pyo3(signature = (data, content_type=None, width=None, height=None, description=""))]
+    #[pyo3(name = "_add_image", signature = (data, content_type=None, width=None, height=None, description=""))]
     pub fn add_image(&self, data: &[u8], content_type: Option<&str>, width: Option<i64>, height: Option<i64>, description: &str) -> Result<Xml> {
         crate::images::add(&mut *self.check()?, &self.uri, data, content_type, width, height, description)
     }

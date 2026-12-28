@@ -9,7 +9,7 @@ __all__ = ['Footnotes', 'Footnote']
 
 class Footnotes:
     "Live footnotes indexed by numeric ID; `add` references live text and `create` builds a note for a detached reference run."
-    def __init__(self, doc): self.doc, self._native = doc, _core.NativeFootnotes(doc.package._native)
+    def __init__(self, doc): self.doc, self._native = doc, _core.NativeFootnotes(doc.package)
     def __iter__(self): return (Footnote(self, native) for native in self._native.items())
     def __getitem__(self, ident): return Footnote(self, self._native.get(int(ident)))
     def _blocks(self, content):

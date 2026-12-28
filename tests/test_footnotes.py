@@ -5,12 +5,12 @@ def test_footnotes_create_reference_and_delete():
     doc = Document.new()
     body = next(doc.main.xml.elements(w.Body))
     paragraph = body(e.p(e.r(e.t('Payment is due on a Business Day.'))))
-    live = doc.footnotes.add(doc.story.find('Business Day'), 'Any day other than a Saturday, Sunday or public holiday.')
+    live = doc.footnotes.add(doc.story.find('Business Day'), '  Any day other than a Saturday, Sunday or public holiday.')
     table = e.tbl(e.tblPr(), e.tblGrid(e.gridCol(w=2000)), e.tr(e.tc(e.p(e.r(e.t('cell'))))))
     detached = doc.footnotes.create([e.p(e.r(e.t('Second'))), table])
     paragraph(detached.reference())
     table_first = doc.footnotes.create([table])
-    assert [n.id for n in doc.footnotes] == [1, 2, 3] and live.text == 'Any day other than a Saturday, Sunday or public holiday.'
+    assert [n.id for n in doc.footnotes] == [1, 2, 3] and live.text == '  Any day other than a Saturday, Sunday or public holiday.'
     assert [r.id for r in doc.main.xml.elements(w.FootnoteReference)] == [1, 2]
     notes = doc.part('FootnotesPart').xml
     assert [(n.type, n.id) for n in notes.elements(w.Footnote)] == [('separator', -1), ('continuationSeparator', 0), (None, 1), (None, 2), (None, 3)]

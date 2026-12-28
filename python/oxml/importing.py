@@ -10,5 +10,5 @@ def import_content(source, elements, destination, parent, index=None):
     "Copy `elements` (paragraph/table or sequence) from `source` into `parent` in `destination` with styles, numbering, images, links, and complete bookmarks, returning the inserted live `Element`s; keeps destination defaults."
     if isinstance(elements, Element): elements = [elements]
     selected = [element._ref for element in elements]
-    ids = _core.import_content(source.package._native, selected, destination.package._native, *parent._ref, index)
+    ids = _core.import_content(source.package, selected, destination.package, *parent._ref, index)
     return [parent._tree._element(node_id) for node_id in ids]

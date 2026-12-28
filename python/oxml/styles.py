@@ -9,11 +9,11 @@ __all__ = ['Styles', 'Style']
 class Styles:
     "Live styles collection indexed by exact `styleId`; use `find` to search by stored display name."
     def __init__(self, doc): self.doc = doc
-    def __iter__(self): return (Style(s) for s in _core.style_items(self.doc.package._native))
-    def __getitem__(self, style_id): return Style(_core.style_get(self.doc.package._native, style_id))
+    def __iter__(self): return (Style(s) for s in _core.style_items(self.doc.package))
+    def __getitem__(self, style_id): return Style(_core.style_get(self.doc.package, style_id))
     def find(self, name, kind=None):
         "Find a style by stored display `name` (optionally filtered by `kind`: `'paragraph'`, `'character'`, or `'table'`), or return `None`."
-        result = _core.style_find(self.doc.package._native, name, kind)
+        result = _core.style_find(self.doc.package, name, kind)
         return None if result is None else Style(result)
 
 class Style(_Definition):

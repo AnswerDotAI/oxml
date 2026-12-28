@@ -128,7 +128,8 @@ impl Footnote {
     }
     #[getter]
     pub fn text(&self) -> Result<String> {
-        Story::new_native(self.xml.clone(), self.element_id, View::Current)?.text_native().map(|text| text.trim_start().to_string())
+        let text = Story::new_native(self.xml.clone(), self.element_id, View::Current)?.text_native()?;
+        Ok(text.strip_prefix(' ').unwrap_or(&text).to_string())
     }
     /// A detached run carrying this note's reference mark.
     pub fn reference(&self) -> Result<Xml> { Ok(Xml::from_document(reference_run(self.id()?)?)) }
