@@ -47,7 +47,7 @@ class Hyperlinks:
     "Live hyperlinks in one `Story`, managing external link relationships automatically."
     def __init__(self, package, story):
         self.package, self.story = package, story
-        self._native = _core.NativeHyperlinks(package._native, story._native, story.part_uri)
+        self._native = _core.NativeHyperlinks(package, story._native, story.part_uri)
     def __iter__(self): return (Hyperlink(self, native) for native in self._native.items())
     def add(self, span, target):
         "Wrap `Range` `span` in a hyperlink to `#bookmark` or external URL `target`."

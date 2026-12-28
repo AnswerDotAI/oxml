@@ -9,15 +9,15 @@ __all__ = ['Numbering', 'NumberingInstance', 'Level']
 class Numbering:
     "Live numbering instances indexed by numeric `numId`."
     def __init__(self, doc): self.doc = doc
-    def __iter__(self): return (NumberingInstance(n) for n in _core.numbering_items(self.doc.package._native))
-    def __getitem__(self, ident): return NumberingInstance(_core.numbering_get(self.doc.package._native, int(ident)))
+    def __iter__(self): return (NumberingInstance(n) for n in _core.numbering_items(self.doc.package))
+    def __getitem__(self, ident): return NumberingInstance(_core.numbering_get(self.doc.package, int(ident)))
     def add(self, levels):
         "Create an abstract numbering definition and list instance from a sequence of `Level` objects."
-        return NumberingInstance(_core.numbering_add(self.doc.package._native, list(levels)))
+        return NumberingInstance(_core.numbering_add(self.doc.package, list(levels)))
     def insert(self, entry):
         "Copy a w:abstractNum or w:num into this document and return its fresh numeric ID. References within the entry are unchanged."
         if not isinstance(entry, Element): entry = Tree(entry).root
-        return _core.numbering_insert(self.doc.package._native, *entry._ref)
+        return _core.numbering_insert(self.doc.package, *entry._ref)
 
 class NumberingInstance(_Definition):
     "Live `w:num` list instance referencing an abstract numbering definition."

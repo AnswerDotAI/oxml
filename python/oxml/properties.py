@@ -9,7 +9,7 @@ from ._dates import lexical
 __all__ = ['Properties']
 
 class _NativeMapping(MutableMapping):
-    def __init__(self, doc): self._native = self._native_type(doc.package._native)
+    def __init__(self, doc): self._native = self._native_type(doc.package)
     def __getitem__(self, name): return self._native.get(name)
     def __delitem__(self, name): self._native.remove(name)
     def __iter__(self): return iter(self._native.keys())

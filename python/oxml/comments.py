@@ -10,7 +10,7 @@ __all__ = ['Comments', 'Comment']
 
 class Comments:
     "Live comments indexed by numeric comment ID, not collection position."
-    def __init__(self, doc): self.doc, self._native = doc, _core.NativeComments(doc.package._native)
+    def __init__(self, doc): self.doc, self._native = doc, _core.NativeComments(doc.package)
     def __iter__(self): return (Comment(self, native) for native in self._native.items())
     def __getitem__(self, ident): return Comment(self, self._native.get(int(ident)))
     def add(self, range, text, author, *, initials='', date=None):
