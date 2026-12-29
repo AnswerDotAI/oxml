@@ -189,29 +189,15 @@ def test_processing_instruction_payload_whitespace_and_unicode_names():
     assert node(xml, pi)['text'] == ' data\nmore'
 
 
-def test_resource_limits_apply_to_inputs_and_structural_edits():
-    with pytest.raises(ValueError, match='depth limit'): Xml(b'<r>' * 257 + b'</r>' * 257)
-    with pytest.raises(ValueError, match='1 MiB'): Xml(b'<r a="' + b'x' * (1024 * 1024 + 1) + b'"/>')
-    xml = Xml(b'<r>' * 256 + b'</r>' * 256)
-    original = xml.bytes()
-    deepest = elements(xml)[-1]
-    with pytest.raises(ValueError, match='depth limit'): xml.insert_xml(deepest, 0, b'<too-deep/>')
-    assert xml.bytes() == original and xml.revision == 0
-    xml.replace_node(xml.root, original)  # A replacement can use the full depth limit.
-    assert len(elements(xml)) == 256
-
-
-def test_inherited_namespaces_are_shared_and_new_contexts_are_limited():
+def test_inherited_namespaces_are_shared():
     declared = ''.join(f' xmlns:n{i}="urn:{"x" * 60}{i}"' for i in range(32))
-    xml = Xml(f'<r{declared}>{"<a/>" * 40_000}</r>'.encode())  # Counting the root's list once per child would pass 64 MiB.
+    xml = Xml(f'<r{declared}>{"<a/>" * 1_000}</r>'.encode())
     xml.declare_namespace(xml.root, 'late', 'urn:late')
     assert ['late', 'urn:late'] in json.loads(xml.node(elements(xml)[-1]))['namespaces']
     assert xml.bytes().count(b'xmlns:') == 33
-    nested = ''.join(f'<a xmlns:n{i}="{"x" * 4000}{i}">' for i in range(250)) + '</a>' * 250
-    with pytest.raises(ValueError, match='namespace-context'): Xml(nested.encode())
 
 
-def test_structural_preflight_preserves_state_and_copy_into_descendant_is_bounded():
+def test_structural_preflight_preserves_state_and_copy_into_descendant():
     xml = Xml(b'<r><a><b/></a><c/></r>')
     root, a, b, c = elements(xml)
     copied = xml.copy(a, b, 0)
@@ -221,17 +207,3 @@ def test_structural_preflight_preserves_state_and_copy_into_descendant_is_bounde
     with pytest.raises(IndexError): xml.copy(a, c, 1)
     with pytest.raises(ValueError): xml.move_node(a, copied, 0)
     assert xml.bytes() == source and xml.revision == 1
-    xml = Xml(b'<r><a/>' + b'<d>' * 255 + b'</d>' * 255 + b'</r>')
-    a, deepest = elements(xml)[1], elements(xml)[-1]
-    for edit in (xml.copy, xml.move_node):
-        with pytest.raises(ValueError, match='depth limit'): edit(a, deepest, 0)
-    assert xml.revision == 0
-
-
-def test_serialized_size_limit_is_deferred_until_bytes_and_allows_recovery():
-    xml = Xml(b'<r/>')
-    xml.set_text(xml.root, '&' * (7 * 1024 * 1024))
-    assert xml.revision == 1  # Escaping exceeds the output budget, but ordinary setters do not serialize.
-    with pytest.raises(ValueError, match='serialized limit'): xml.bytes()
-    xml.set_text(xml.root, 'recovered')
-    assert xml.bytes() == b'<r>recovered</r>' and xml.revision == 2

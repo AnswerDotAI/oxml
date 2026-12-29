@@ -19,7 +19,7 @@ pub(crate) fn arr(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwra
 pub(crate) fn rank(v: &str) -> Option<u8> { if v.is_empty() { Some(0) } else { VERSIONS.iter().position(|version| *version == v).map(|i| i as u8) } }
 pub(crate) fn available(v: &str, target: &str) -> bool { matches!((rank(v), rank(target)), (Some(a), Some(b)) if a <= b) }
 pub fn check_target(target: &str) -> Result<()> { if VERSIONS.contains(&target) { Ok(()) } else { Err(invalid("unknown validation target")) } }
-pub(crate) fn namespace(prefix: &str) -> &'static str { NAMESPACES.binary_search_by_key(&prefix, |&(p, _)| p).map_or("", |i| NAMESPACES[i].1) }
+pub(crate) fn namespace(prefix: &str) -> &'static str { NAMESPACES.binary_search_by_key(&prefix, |&(p, _, _)| p).map_or("", |i| NAMESPACES[i].1) }
 pub(crate) fn expanded(q: &str) -> (&'static str, &str) { let (prefix, local) = q.split_once(':').unwrap_or(("", q)); (namespace(prefix), local) }
 fn qname(id: &str) -> &str { id.rsplit('/').next().unwrap_or("") }
 fn attribute<'a>(n: &'a Node, q: &str) -> Option<&'a str> { let (uri, local) = expanded(q); n.element()?.attribute(uri, local) }
@@ -52,8 +52,8 @@ impl Report {
 }
 
 #[pyfunction]
-pub fn namespace_bindings() -> HashMap<&'static str, &'static str> { NAMESPACES.iter().copied().collect() }
-pub(crate) fn prefix_of(uri: &str) -> &'static str { NAMESPACES.iter().find(|&&(_, u)| u == uri).map_or("", |&(p, _)| p) }
+pub fn namespace_bindings() -> HashMap<&'static str, &'static str> { NAMESPACES.iter().map(|&(p, u, _)| (p, u)).collect() }
+pub(crate) fn prefix_of(uri: &str) -> &'static str { NAMESPACES.iter().find(|&&(_, u, _)| u == uri).map_or("", |&(p, _, _)| p) }
 
 type FacadeEnum = (&'static str, Vec<(&'static str, &'static str)>);
 type FacadeType = (&'static str, bool, Vec<(&'static str, &'static str)>);
@@ -108,8 +108,9 @@ type QName = (&'static str, &'static str);
 #[derive(Default)]
 struct SchemaIndex {
     roots: HashMap<QName, Option<&'static str>>, root_candidates: HashMap<QName, Vec<&'static str>>,
-    children: HashMap<&'static str, HashMap<QName, Option<&'static str>>>, semantics: HashMap<QName, Vec<Rule>>, element_versions: HashMap<QName, u8>,
-    namespace_versions: HashMap<&'static str, u8>, particles: HashMap<&'static str, Particle>, child_order: HashMap<&'static str, HashMap<QName, usize>>
+    children: HashMap<&'static str, HashMap<QName, Option<&'static str>>>, semantics: HashMap<QName, Vec<Rule>>,
+    // Matches Open XML SDK element-level `IsInVersion` skipping (e.g. `OpenXmlUnknownElement` `<w16se:sym>`).
+    element_versions: HashMap<QName, u8>, particles: HashMap<&'static str, Particle>, child_order: HashMap<&'static str, HashMap<QName, usize>>,
 }
 
 fn schema_index() -> &'static SchemaIndex {
@@ -120,7 +121,6 @@ fn schema_index() -> &'static SchemaIndex {
             let name = expanded(qname(id));
             let version = rank(s(&t["version"])).unwrap_or(u8::MAX);
             index.element_versions.entry(name).and_modify(|v| *v = (*v).min(version)).or_insert(version);
-            index.namespace_versions.entry(name.0).and_modify(|v| *v = (*v).min(version)).or_insert(version);
             if !t["is_abstract"].as_bool().unwrap_or(false) { index.root_candidates.entry(name).or_default().push(id); }
             let children = index.children.entry(id).or_default();
             for child in arr(&t["children"]).iter().map(s) { children.entry(expanded(qname(child))).and_modify(|v| *v = None).or_insert(Some(child)); }
@@ -143,7 +143,6 @@ fn schema_index() -> &'static SchemaIndex {
 }
 
 fn has_facet(definition: &Value, value: &str) -> bool { arr(&definition["Facets"]).iter().any(|f| s(&f["Value"]) == value) }
-pub fn enum_contains(full_name: &str, value: &str) -> bool { facade_index().enums.get(full_name).is_some_and(|e| has_facet(e, value)) }
 
 fn resolve(n: &Node, parent: Option<&str>) -> Option<&'static str> {
     let index = schema_index();
@@ -179,7 +178,7 @@ pub fn child_of_type(xml: &Xml, parent: usize, type_id: Option<&str>) -> Result<
     Ok(found)
 }
 
-pub(crate) fn setting_attribute(name: &str) -> Result<&'static Value> {
+fn setting_attribute(name: &str) -> Result<&'static Value> {
     let index = schema_index();
     let w = expanded("w:settings").0;
     let parent = index.roots.get(&(w, "settings")).copied().flatten().unwrap();
@@ -188,6 +187,14 @@ pub(crate) fn setting_attribute(name: &str) -> Result<&'static Value> {
     let attrs = arr(&t["attributes"]);
     if t["is_leaf"] == true && attrs.len() == 1 && s(&attrs[0]["QName"]) == "w:val" { return Ok(&attrs[0]); }
     Err(Error::Unsupported(format!("{name} is not a flat value setting; use settings.root")))
+}
+
+#[pyfunction]
+#[pyo3(signature=(name, value=None, writing=false))]
+pub fn check_setting(name: &str, value: Option<&str>, writing: bool) -> Result<&'static str> {
+    let a = setting_attribute(name)?;
+    if let Some(v) = value { checked_attribute(a, name, v, writing)?; }
+    Ok(s(&a["Type"]))
 }
 
 /// Builder coercions come from enum values, not SDK type-name conventions.
@@ -375,7 +382,7 @@ fn datetime(value: &str, gaps: &mut BTreeSet<String>) -> bool {
     parsed.is_ok_and(|t| (1..=9999).contains(&t.year()) && t.nanosecond() < 1_000_000_000)
 }
 
-pub(crate) fn boolean(kind: &str, value: &str) -> Option<bool> {
+fn boolean(kind: &str, value: &str) -> Option<bool> {
     let value = match kind { "BooleanValue" => value.trim_matches(xml::space), "OnOffValue" => value, _ => return None };
     match value {
         "true" | "1" => Some(true), "false" | "0" => Some(false), "on" if kind == "OnOffValue" => Some(true), "off" if kind == "OnOffValue" => Some(false),
@@ -514,7 +521,7 @@ fn typed_descriptor(type_id: &str, property: &str) -> Result<&'static Value> {
     attrs.iter().find(|a| s(&a["PropertyName"]) == property).ok_or_else(|| Error::Invalid("unknown typed attribute".into()))
 }
 
-pub(crate) fn checked_attribute(a: &Value, property: &str, value: &str, writing: bool) -> Result<()> {
+fn checked_attribute(a: &Value, property: &str, value: &str, writing: bool) -> Result<()> {
     let mut gaps = BTreeSet::new();
     let errors = check_attr(a, Some(value), "Microsoft365", &mut gaps);
     if !errors.is_empty() { return Err(invalid(format!("{property}: {value:?}: {}", errors.join(", ")))); }
@@ -669,14 +676,12 @@ impl Matcher<'_> {
     }
 }
 
-pub(crate) fn ignorable(doc: &Document, id: usize, uri: &str) -> bool {
+fn ignorable(doc: &Document, id: usize, uri: &str) -> bool {
     if uri.is_empty() { return false; }
     ancestors(doc, id).filter_map(Node::element)
         .any(|a| a.attribute(MC, "Ignorable").is_some_and(|v| v.split_whitespace().any(|prefix| a.namespace(prefix) == Some(uri))))
 }
-pub(crate) fn namespace_available(uri: &str, target: &str) -> bool {
-    uri == MC || uri == XML_NS || schema_index().namespace_versions.get(uri).is_some_and(|version| Some(*version) <= rank(target))
-}
+fn namespace_available(uri: &str, target: &str) -> bool { !uri.is_empty() && NAMESPACES.iter().any(|&(_, u, v)| u == uri && available(v, target)) }
 fn process_content(doc: &Document, id: usize) -> bool {
     let name = &doc.element(id).unwrap().name;
     ancestors(doc, id).filter_map(Node::element).any(|a| {

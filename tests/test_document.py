@@ -67,6 +67,7 @@ def test_new_document_structural_edits_preserve_live_handles(tmp_path):
     assert dict(doc.properties) == {'title': 'Agreement', 'creator': 'Drafter'} and '/docProps/core.xml' in doc.package.part_names()
     doc.properties['title'] = 'Services agreement'
     del doc.properties['creator']
+    with pytest.raises(ValueError): doc.properties['created'] = datetime(2026, 9, 14)
     doc.properties['created'] = datetime(2026, 9, 14, tzinfo=timezone.utc)
     assert doc.properties['created'] == '2026-09-14T00:00:00+00:00'
     assert not doc.validate()['issues']
@@ -135,6 +136,7 @@ def test_equivalent_part_names_share_xml_state_and_invalidation():
     with pytest.raises(ReferenceError): _ = root.raw
     with pytest.raises(ReferenceError): alias.read_bytes()
     assert replacement.uri == main.uri
+    assert b'flag="edited"' in Document.from_bytes(doc.bytes()).main.read_bytes()
 
 @pytest.mark.parametrize('occupied', ['/CUSTOMXML/ITEM1.XML', '/CUSTOMXML/ITEMPROPS1.XML'])
 def test_set_custom_xml_preserves_other_stores_and_reuses_id(occupied):
@@ -170,6 +172,12 @@ def test_missing_dependency_is_reported_without_discarding_main_validation():
     assert any(i['target'] == 'comments.xml' for i in report['coverage']['incomplete_dependencies'])
     assert any(i['rule_id'] == 'relationship-target' and i['category'] == 'package' for i in report['issues'])
     assert '/word/document.xml' in report['scope']['part_uris'] and not report['coverage']['complete']
+    broken = BytesIO()
+    with ZipFile(source) as before, ZipFile(broken, 'w') as after:
+        for entry in before.infolist(): after.writestr(entry, before.read(entry))
+        after.writestr('word/_rels/comments.xml.rels', b'<broken')
+    broken_report = Document.from_bytes(broken.getvalue()).validate()
+    assert any(i['rule_id'] == 'relationship-xml' and i['part_uri'] == '/word/comments.xml' for i in broken_report['issues'])
 
 def test_many_typed_edits_share_live_nodes_without_rebuilding_document_views():
     doc = Document.new()
@@ -235,3 +243,15 @@ def test_images_are_sniffed_sized_and_numbered():
     assert (int(jpg_extent.get('cx')), int(jpg_extent.get('cy'))) == (19050, 9525)
     for bad in (b'not an image', b'\xff\xd8\xff\xe0\x00\x01', b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dXXXX' + b'\x00' * 17):
         with pytest.raises(ValueError, match='content_type'): doc.main.add_image(bad)
+    big = fromstring(doc.main.add_image(png(4, 2), width=10**16)._tree.bytes()).find('.//wp:extent', namespace_uris)
+    assert (int(big.get('cx')), int(big.get('cy'))) == (10**16, 5 * 10**15)
+    for bad_img, kw in [(png(1, 4), dict(width=2**62)), (png(1, 1, dpi=2_540_000), dict(width=914400))]:
+        with pytest.raises(ValueError): doc.main.add_image(bad_img, **kw)
+    for bad_kw in (dict(width=914400.5), dict(width=True, height=True)):
+        with pytest.raises(TypeError): doc.main.add_image(png(4, 2), **bad_kw)
+    next(reopened.main.xml.elements(w.Drawing)).elements().__next__().children[2].set_attribute('', 'id', '9999999999')
+    reopened_img = Document.from_bytes(reopened.bytes())
+    assert reopened_img.main.add_image(png(1, 1)) is not None
+    before_bytes = doc.bytes()
+    with pytest.raises(ValueError, match='metadata'): doc.package.part('/[Content_Types].xml').add_image(png(4, 2))
+    assert doc.bytes() == before_bytes

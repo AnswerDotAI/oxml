@@ -1,11 +1,10 @@
 use crate::error::{invalid, Error, Result};
-use crate::schema::{namespace, s, schema};
-use crate::xml::{self, check_local, escaped, xml_char, Attribute, Document, Element, Name, NodeKind};
+use crate::xml::{self, check_local, xml_char, Attribute, Document, Element, Name, NodeKind};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::path::Path;
 use std::str;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,40 +21,8 @@ const MAIN_CT: &str = "application/vnd.openxmlformats-officedocument.wordprocess
 const OFFICE_REL_PREFIX: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
 const STRICT_REL_PREFIX: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
 const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
-const MAX_ENTRIES: usize = 10_000;
-const MAX_PART: u64 = 256 * 1024 * 1024;
-const MAX_TOTAL: u64 = 1024 * 1024 * 1024;
-const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
-const MAX_METADATA: u64 = 8 * 1024 * 1024;
 
 fn zip_error(error: impl std::fmt::Display) -> Error { invalid(format!("Invalid or unsupported ZIP archive: {error}")) }
-
-// This preflight does not read ZIP entries. zip-rs silently deduplicates its index, so
-// retain the bounded EOCD entry count before handing parsing to the ZIP implementation.
-fn zip_entry_count(data: &[u8]) -> Result<usize> {
-    if data.len() > MAX_ARCHIVE { return Err(invalid("Archive exceeds the 512 MiB limit")); }
-    if data.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) { return Err(invalid("Encrypted/compound Office packages are unsupported")); }
-    let end = (0..data.len().saturating_sub(21)).rev().take(65_536)
-        .find(|&i| data[i..].starts_with(b"PK\x05\x06") && i + 22 + u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize == data.len())
-        .ok_or_else(|| invalid("Missing or malformed ZIP end-of-central-directory record"))?;
-    let u16_at = |i| u16::from_le_bytes([data[end + i], data[end + i + 1]]);
-    if end >= 20 && &data[end - 20..end - 16] == b"PK\x06\x07" || u16_at(10) == u16::MAX || data[end + 12..end + 16] == [255; 4]
-        || data[end + 16..end + 20] == [255; 4] { return Err(invalid("ZIP64 archives are unsupported")); }
-    if u16_at(4) != 0 || u16_at(6) != 0 || u16_at(8) != u16_at(10) { return Err(invalid("Multidisk ZIP archives are unsupported")); }
-    let count = u16_at(10) as usize;
-    if count > MAX_ENTRIES { return Err(invalid("Archive exceeds the 10,000 entry limit")); }
-    let u32_at = |i| u32::from_le_bytes(data[end + i..end + i + 4].try_into().unwrap()) as usize;
-    let (mut pos, size) = (u32_at(16), u32_at(12));
-    if pos.checked_add(size) != Some(end) { return Err(invalid("Invalid ZIP central-directory bounds")); }
-    for _ in 0..count {
-        let header = data.get(pos..pos.saturating_add(46)).ok_or_else(|| invalid("Truncated ZIP central directory"))?;
-        if !header.starts_with(b"PK\x01\x02") { return Err(invalid("Invalid ZIP central-directory entry count")); }
-        pos += 46 + [28, 30, 32].iter().map(|&i| u16::from_le_bytes([header[i], header[i + 1]]) as usize).sum::<usize>();
-        if pos > end { return Err(invalid("ZIP central-directory entry exceeds its bounds")); }
-    }
-    if pos != end { return Err(invalid("ZIP central-directory count does not cover every entry")); }
-    Ok(count)
-}
 
 fn part_uri(uri: &str) -> Result<()> {
     if uri == TYPES { return Ok(()); }
@@ -175,7 +142,6 @@ pub(crate) fn canonical_relationship_kind(kind: &str) -> Cow<'_, str> {
     match kind.strip_prefix(STRICT_REL_PREFIX) { Some(suffix) => Cow::Owned(format!("{OFFICE_REL_PREFIX}{suffix}")), None => Cow::Borrowed(kind) }
 }
 fn is_office_document(kind: &str) -> bool { canonical_relationship_kind(kind) == OFFICE_REL }
-fn is_signature(kind: &str) -> bool { kind.contains("/digital-signature/") }
 
 fn append_record(doc: &mut Document, local: &str, attributes: &[(&str, &str)]) -> Result<()> {
     let root = doc.element(doc.root)?;
@@ -193,83 +159,36 @@ impl Relationship { pub(crate) fn canonical_kind(&self) -> Cow<'_, str> { canoni
 
 pub struct PackageData {
     original: Arc<[u8]>, archive: ZipArchive<Cursor<Arc<[u8]>>>, names: BTreeMap<String, String>, changes: BTreeMap<String, Option<Vec<u8>>>, main: String,
-    signed: bool, loaded: BTreeMap<String, (Xml, u64)>, generations: BTreeMap<String, u64>, pub(crate) next_drawing_id: u32
+    loaded: BTreeMap<String, Xml>, generations: BTreeMap<String, u64>, pub(crate) next_drawing_id: u32
 }
 
-/// Check every ZIP entry and map each lowercase name to the name it has in the archive; directories keep a trailing '/'.
-fn read_names(data: &[u8], archive: &mut ZipArchive<Cursor<Arc<[u8]>>>) -> Result<BTreeMap<String, String>> {
+/// Map each lowercase OPC part name to the name it has in the archive; directories keep a trailing '/'.
+fn read_names(archive: &mut ZipArchive<Cursor<Arc<[u8]>>>) -> Result<BTreeMap<String, String>> {
     let mut names = BTreeMap::new();
-    let (mut total, mut ranges) = (0_u64, Vec::new());
-    let central = archive.central_directory_start();
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(zip_error)?;
-        if entry.encrypted() { return Err(invalid("Encrypted ZIP entries are unsupported")); }
-        if entry.is_symlink() { return Err(invalid("Symlink ZIP entries are forbidden")); }
-        if !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
-            return Err(invalid("Only Stored and Deflated ZIP entries are supported"));
-        }
-        let header = |start: u64, len: usize| usize::try_from(start).ok().and_then(|start| data.get(start..start.saturating_add(len)));
-        let local = header(entry.header_start(), 30).ok_or_else(|| invalid("Truncated ZIP local header"))?;
-        let central_header = header(entry.central_header_start(), 46).ok_or_else(|| invalid("Truncated ZIP central header"))?;
-        let name_len = u16::from_le_bytes([local[26], local[27]]) as usize;
-        if !local.starts_with(b"PK\x03\x04") || local[6..10] != central_header[8..12] || header(entry.header_start() + 30, name_len) != Some(entry.name_raw()) {
-            return Err(invalid("ZIP local-header name, flags or compression method disagrees with the central directory"));
-        }
         let name = entry.name().map_err(zip_error)?;
         if str::from_utf8(entry.name_raw()).ok() != Some(name.as_ref()) { return Err(invalid("Non-UTF-8 ZIP entry names are unsupported")); }
         let uri = format!("/{name}");
         let part = uri.strip_suffix('/').unwrap_or(&uri);
         part_uri(part)?;
         if names.insert(part.to_ascii_lowercase(), uri).is_some() { return Err(invalid("Duplicate/equivalent OPC part names are forbidden")); }
-        if entry.size() > MAX_PART { return Err(invalid("ZIP entry exceeds the 256 MiB uncompressed limit")); }
-        total += entry.size();
-        if total > MAX_TOTAL { return Err(invalid("Archive exceeds the 1 GiB uncompressed limit")); }
-        let start = entry.data_start().ok_or_else(|| invalid("Missing ZIP payload offset"))?;
-        let end = start.checked_add(entry.compressed_size()).ok_or_else(|| invalid("ZIP offset overflow"))?;
-        if end > central || entry.header_start() >= start { return Err(invalid("Invalid ZIP entry bounds")); }
-        ranges.push((entry.header_start(), end));
     }
-    ranges.sort_unstable();
-    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) { return Err(invalid("Overlapping ZIP entries are forbidden")); }
     Ok(names)
-}
-
-fn read_entry(entry: &mut zip::read::ZipFile<'_, Cursor<Arc<[u8]>>>, uri: &str, out: &mut impl Write) -> Result<()> {
-    let expected = entry.size();
-    if is_metadata(uri) && expected > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
-    if expected > MAX_PART { return Err(invalid("ZIP payload size does not match the bounded index")); }
-    if io::copy(&mut (&mut *entry).take(expected + 1), out).map_err(zip_error)? != expected {
-        return Err(invalid("ZIP payload size does not match the bounded index"));
-    }
-    Ok(())
 }
 
 impl PackageData {
     pub fn open(data: &[u8]) -> Result<Self> {
-        let count = zip_entry_count(data)?;
         let original: Arc<[u8]> = data.into();
         let mut archive = ZipArchive::new(Cursor::new(original.clone())).map_err(zip_error)?;
-        if archive.len() != count { return Err(invalid("Duplicate ZIP entry names are forbidden")); }
-        let names = read_names(data, &mut archive)?;
-        let mut package = Self { original, archive, names, changes: BTreeMap::new(), main: String::new(), signed: false, loaded: BTreeMap::new(),
-            generations: BTreeMap::new(), next_drawing_id: 0 };
-        package.signed = package.has_signature()?;
+        let names = read_names(&mut archive)?;
+        let mut package = Self { original, archive, names, changes: BTreeMap::new(), main: String::new(), loaded: BTreeMap::new(), generations: BTreeMap::new(),
+            next_drawing_id: 0 };
         let mains = package.rels("/", |r| r.attribute("", "Type").is_some_and(is_office_document) && r.attribute("", "TargetMode") != Some("External"))?;
         let [main] = mains.as_slice() else { return Err(invalid("DOCX needs exactly one internal officeDocument package relationship")) };
         package.main = package.relationship_target("/", &main.target)?;
         if package.content_type(&package.main.clone())? != MAIN_CT { return Err(invalid("The officeDocument part is not a DOCX document main part")); }
         Ok(package)
-    }
-
-    fn has_signature(&mut self) -> Result<bool> {
-        let types = self.metadata(TYPES)?;
-        let mut signed = records(&*types.read()?).any(|(_, r)| r.attribute("", "ContentType").is_some_and(|s| s.contains("digital-signature")));
-        for uri in self.part_names() {
-            signed |= uri.to_ascii_lowercase().starts_with("/_xmlsignatures/");
-            // Reads every set of relationships, so opening a package checks them all.
-            if let Some(source) = rels_source(&uri) { signed |= !self.rels(&source, |r| r.attribute("", "Type").is_some_and(is_signature))?.is_empty(); }
-        }
-        Ok(signed)
     }
 
     pub fn existing(&self, uri: &str) -> Result<String> {
@@ -282,7 +201,7 @@ impl PackageData {
 
     pub fn data(&self, uri: &str) -> Result<Vec<u8>> {
         let name = self.existing(uri)?;
-        if let Some((xml, _)) = self.loaded.get(&name) { return xml.to_bytes(); }
+        if let Some(xml) = self.loaded.get(&name) { return xml.to_bytes(); }
         self.stored_data(&name)
     }
 
@@ -291,7 +210,7 @@ impl PackageData {
         let mut archive = self.archive.clone();
         let mut entry = archive.by_name(&name[1..]).map_err(zip_error)?;
         let mut data = Vec::new();
-        read_entry(&mut entry, name, &mut data)?;
+        io::copy(&mut entry, &mut data).map_err(zip_error)?;
         Ok(data)
     }
 
@@ -306,21 +225,14 @@ impl PackageData {
                 Ok(name) => format!("/{name}"), Err(e) => { errors.push((format!("ZIP entry {index}"), e.to_string())); continue; }
             };
             if self.changes.contains_key(&uri) || self.loaded.contains_key(&uri) { continue; }
-            if let Err(e) = read_entry(&mut entry, &uri, &mut io::sink()) { errors.push((uri, e.to_string())); }
+            if let Err(e) = io::copy(&mut entry, &mut io::sink()) { errors.push((uri, e.to_string())); }
         }
         errors
     }
 
-    fn editable(&self) -> Result<()> {
-        if self.signed { return Err(invalid("Signed packages are read-only; only unchanged pass-through saving is supported")); }
-        Ok(())
-    }
-
     fn ordinary(&self, uri: &str) -> Result<()> {
-        self.editable()?;
         part_uri(uri)?;
         if is_metadata(uri) { return Err(invalid("Use content-type/relationship operations for OPC metadata")); }
-        if uri.to_ascii_lowercase().starts_with("/_xmlsignatures/") { return Err(invalid("Creating digital signatures is unsupported")); }
         Ok(())
     }
 
@@ -332,10 +244,10 @@ impl PackageData {
     /// Live OPC metadata, parsed and checked on first use. Edits are serialized with the other loaded parts.
     fn metadata(&mut self, uri: &str) -> Result<Xml> {
         let name = self.existing(uri)?;
-        if let Some((xml, _)) = self.loaded.get(&name) { return Ok(xml.clone()); }
+        if let Some(xml) = self.loaded.get(&name) { return Ok(xml.clone()); }
         let xml = Xml::new(&self.stored_data(&name)?)?;
         check_metadata(&*xml.read()?, rels_source(&name).as_deref())?;
-        self.loaded.insert(name, (xml.clone(), 0));
+        self.loaded.insert(name, xml.clone());
         Ok(xml)
     }
 
@@ -366,79 +278,54 @@ impl PackageData {
     }
 
     fn invalidate(&mut self, uri: &str) {
-        if let Some((xml, _)) = self.loaded.remove(uri) { xml.invalidate(); }
+        if let Some(xml) = self.loaded.remove(uri) { xml.invalidate(); }
         *self.generations.entry(uri.to_string()).or_default() += 1;
     }
 
     pub fn load_xml(&mut self, uri: &str) -> Result<Xml> {
         let name = self.existing(uri)?;
         if is_metadata(&name) { return Err(invalid("Use scoped content-type and relationship APIs for package metadata")); }
-        if let Some((xml, _)) = self.loaded.get(&name) { return Ok(xml.clone()); }
+        if let Some(xml) = self.loaded.get(&name) { return Ok(xml.clone()); }
         let xml = Xml::new(&self.stored_data(&name)?)?;
-        xml.set_read_only(self.signed);
-        self.loaded.insert(name, (xml.clone(), 0));
+        self.loaded.insert(name, xml.clone());
         Ok(xml)
     }
 
-    fn flush(&mut self) -> Result<()> {
-        for (uri, (xml, saved_revision)) in &mut self.loaded {
-            let revision = xml.revision();
-            if revision != *saved_revision {
-                let data = xml.to_bytes()?;
-                if is_metadata(uri) && data.len() as u64 > MAX_METADATA { return Err(invalid("OPC metadata exceeds the 8 MiB limit")); }
-                self.changes.insert(uri.clone(), Some(data));
-                *saved_revision = revision;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn output(&mut self) -> Result<Vec<u8>> {
-        enum Entry<'a> { Replace(String, SimpleFileOptions, &'a [u8]), Copy(usize, Option<String>) }
-        self.flush()?;
-        if self.changes.is_empty() { return Ok(self.original.to_vec()); }
-        self.editable()?;
+    pub fn output(&self) -> Result<Vec<u8>> {
+        enum Entry<'a> { Replace(String, SimpleFileOptions, Cow<'a, [u8]>), Copy(usize, bool) }
+        if self.changes.is_empty() && self.loaded.values().all(|xml| xml.revision() == 0) { return Ok(self.original.to_vec()); }
+        let mut pending: BTreeMap<&str, Option<Cow<'_, [u8]>>> = self.changes.iter().map(|(k, v)| (k.as_str(), v.as_deref().map(Cow::Borrowed))).collect();
+        for (uri, xml) in self.loaded.iter().filter(|(_, xml)| xml.revision() != 0) { pending.insert(uri.as_str(), Some(Cow::Owned(xml.to_bytes()?))); }
         let mut archive = self.archive.clone();
         let mut plan = Vec::with_capacity(archive.len());
-        let (mut total, mut count) = (0_u64, 0);
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i).map_err(zip_error)?;
             let name = format!("/{}", entry.name().map_err(zip_error)?);
-            let size = match self.changes.get(&name) {
-                Some(Some(data)) => { plan.push(Entry::Replace(name, entry.options(), data)); data.len() as u64 } Some(None) => continue,
-                None => { plan.push(Entry::Copy(i, (!self.loaded.contains_key(&name)).then_some(name))); entry.size() }
-            };
-            total += size;
-            count += 1;
+            match pending.remove(name.as_str()) {
+                Some(Some(data)) => plan.push(Entry::Replace(name, entry.options(), data)), Some(None) => continue,
+                None => plan.push(Entry::Copy(i, !self.loaded.contains_key(&name)))
+            }
         }
-        let added: Vec<_> = self.changes.iter()
-            .filter_map(|(name, change)| change.as_deref().filter(|_| archive.index_for_name(&name[1..]).is_none()).map(|data| (name.as_str(), data)))
-            .collect();
-        total += added.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
-        count += added.len();
-        if count > MAX_ENTRIES || total > MAX_TOTAL { return Err(invalid("Saved package exceeds the 10,000 entry or 1 GiB uncompressed limit")); }
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.set_raw_comment(archive.comment().into()).map_err(zip_error)?;
         for item in plan {
             match item {
                 Entry::Replace(name, options, data) => {
                     writer.start_file(&name[1..], options).map_err(zip_error)?;
-                    writer.write_all(data).map_err(zip_error)?;
+                    writer.write_all(&data).map_err(zip_error)?;
                 }
                 Entry::Copy(i, verify) => {
                     // raw_copy_file trusts the CRC. Verify decompression before accepting it.
-                    if let Some(name) = verify { read_entry(&mut archive.by_index(i).map_err(zip_error)?, &name, &mut io::sink())?; }
+                    if verify { io::copy(&mut archive.by_index(i).map_err(zip_error)?, &mut io::sink()).map_err(zip_error)?; }
                     writer.raw_copy_file(archive.by_index_raw(i).map_err(zip_error)?).map_err(zip_error)?;
                 }
             }
         }
-        for (name, data) in added {
+        for (name, data) in pending.into_iter().filter_map(|(name, change)| change.map(|data| (name, data))) {
             writer.start_file(&name[1..], SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)).map_err(zip_error)?;
-            writer.write_all(data).map_err(zip_error)?;
+            writer.write_all(&data).map_err(zip_error)?;
         }
-        let result = writer.finish().map_err(zip_error)?.into_inner();
-        if result.len() > MAX_ARCHIVE { return Err(invalid("Saved archive exceeds the 512 MiB limit")); }
-        Ok(result)
+        Ok(writer.finish().map_err(zip_error)?.into_inner())
     }
 }
 
@@ -486,8 +373,6 @@ impl PackageData {
     pub fn add_part(&mut self, uri: &str, content_type: &str, data: &[u8]) -> Result<()> {
         self.ordinary(uri)?;
         if self.occupied(uri) { return Err(invalid("OPC part already exists")); }
-        if content_type.contains("digital-signature") { return Err(invalid("Creating digital signatures is unsupported")); }
-        if data.len() as u64 > MAX_PART { return Err(invalid("Part exceeds the 256 MiB limit")); }
         self.set_type(uri, content_type)?;
         self.put(uri, data.to_vec());
         Ok(())
@@ -498,22 +383,15 @@ impl PackageData {
         if self.content_type(&name).is_ok_and(|s| s == content_type) { return Ok(()); }
         self.ordinary(&name)?;
         if name == self.main && content_type != MAIN_CT { return Err(invalid("The DOCX main part content type cannot be changed")); }
-        if content_type.contains("digital-signature") { return Err(invalid("Creating digital signatures is unsupported")); }
         self.set_type(&name, content_type)
     }
 
     pub fn replace_part(&mut self, uri: &str, data: &[u8]) -> Result<()> {
         let name = self.existing(uri)?;
-        if self.data(&name)? == data {
-            // A replacement still ends this part handle's lifetime, including for equal bytes.
-            self.flush()?;
-            self.invalidate(&name);
-            return Ok(());
-        }
         self.ordinary(&name)?;
-        if data.len() as u64 > MAX_PART { return Err(invalid("Part exceeds the 256 MiB limit")); }
+        // A replacement still ends this part handle's lifetime, including for equal bytes.
+        if self.loaded.get(&name).is_some_and(|xml| xml.revision() != 0) || self.data(&name)? != data { self.put(&name, data.to_vec()); }
         self.invalidate(&name);
-        self.put(&name, data.to_vec());
         Ok(())
     }
 
@@ -558,13 +436,6 @@ impl PackageData {
         Ok(self.rels(&source, |r| r.attribute("", "Id") == Some(id))?.pop())
     }
 
-    /// The parts that `source_uri` relates to internally as `kind`.
-    fn targets(&mut self, source_uri: &str, kind: &str) -> Result<Vec<String>> {
-        let source = self.relationship_source(source_uri)?;
-        let rels = self.rels(&source, |r| r.attribute("", "Type").is_some_and(|t| canonical_relationship_kind(t) == kind))?;
-        rels.iter().filter(|r| r.mode == "Internal").map(|r| self.relationship_target(&source, &r.target)).collect()
-    }
-
     pub fn relationship_part(&mut self, source_uri: &str, relationship_id: &str) -> Result<Option<String>> {
         let rel = self.relationship(source_uri, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
         if rel.mode == "External" { return Ok(None); }
@@ -587,13 +458,11 @@ impl PackageData {
 
     pub fn add_relationship(
         &mut self, source_uri: &str, relationship_type: &str, target: &str, target_mode: &str, relationship_id: Option<&str>) -> Result<String> {
-        self.editable()?;
         let source = self.relationship_source(source_uri)?;
         if source != "/" { self.ordinary(&source)?; }
         if !["Internal", "External"].contains(&target_mode) { return Err(invalid("TargetMode must be Internal or External")); }
         if !relationship_type.contains(':') || relationship_type.chars().any(|c| c.is_whitespace() || !xml_char(c)) || target.is_empty()
             || target.chars().any(|c| c.is_whitespace() || !xml_char(c)) { return Err(invalid("Invalid relationship type or target")); }
-        if is_signature(relationship_type) { return Err(invalid("Creating digital signatures is unsupported")); }
         if source == "/" && is_office_document(relationship_type) { return Err(invalid("The DOCX already has its officeDocument relationship")); }
         if target_mode == "Internal" { self.existing(&resolve_target(&source, target)?)?; }
         let rels = self.rels(&source, |_| true)?;
@@ -613,39 +482,13 @@ impl PackageData {
     }
 
     pub fn remove_relationship(&mut self, source_uri: &str, relationship_id: &str) -> Result<()> {
-        self.editable()?;
         let rel = self.relationship(source_uri, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
         if source_uri == "/" && is_office_document(&rel.kind) { return Err(invalid("The main officeDocument relationship cannot be removed")); }
         self.metadata(&rels_uri(source_uri)?)?.edit(|doc| doc.remove(rel.node_id))
     }
 
-    pub fn set_custom_xml(&mut self, item_id: &str, data: &[u8], schema_uri: Option<&str>) -> Result<String> {
-        let parts = &schema()["parts"];
-        let (item_rel, props_info) = (s(&parts["CustomXmlPart"]["RelationshipType"]), &parts["CustomXmlPropertiesPart"]);
-        let props_rel = s(&props_info["RelationshipType"]);
-        let ds = namespace("ds");
-        let item_id = item_id.to_uppercase();
-        let main = self.main.clone();
-        for item in self.targets(&main, item_rel)? {
-            for props in self.targets(&item, props_rel)? {
-                let xml = self.load_xml(&props)?;
-                if xml.attribute(xml.root()?, ds, "itemID")?.is_some_and(|v| v.to_uppercase() == item_id) { self.replace_part(&item, data)?; return Ok(item); }
-            }
-        }
-        let refs = schema_uri.map_or(String::new(), |uri| format!(r#"<ds:schemaRefs><ds:schemaRef ds:uri="{}"/></ds:schemaRefs>"#, escaped(uri, true)));
-        let properties = format!(r#"<ds:datastoreItem xmlns:ds="{ds}" ds:itemID="{}">{refs}</ds:datastoreItem>"#, escaped(&item_id, true));
-        let properties = xml::parse_bytes(properties.as_bytes())?.serialize()?;
-        let uris = |n| (format!("/customXml/item{n}.xml"), format!("/customXml/itemProps{n}.xml"));
-        let (item, props) = (1..).map(uris).find(|(item, props)| !self.occupied(item) && !self.occupied(props)).unwrap();
-        self.add_part(&item, "application/xml", data)?;
-        self.add_part(&props, s(&props_info["ContentType"]), properties.as_bytes())?;
-        self.add_relationship(&item, props_rel, &props, "Internal", None)?;
-        self.add_relationship(&main, item_rel, &item, "Internal", None)?;
-        Ok(item)
-    }
-
     /// Write a temporary file beside `path`, then put it in place.
-    pub fn save(&mut self, path: &Path) -> Result<()> {
+    pub fn save(&self, path: &Path) -> Result<()> {
         let data = self.output()?;
         let mut temporary = tempfile::Builder::new().make_in(path.parent().unwrap_or(path), |path| fs::File::create_new(path))?;
         if let Ok(metadata) = fs::metadata(path) { temporary.as_file().set_permissions(metadata.permissions())?; }
@@ -664,19 +507,12 @@ impl PackageData {
 pub struct Package { state: Arc<Mutex<PackageData>> }
 impl Package {
     pub fn lock(&self) -> Result<MutexGuard<'_, PackageData>> { self.state.lock().map_err(|_| invalid("Package state lock was poisoned")) }
-    pub fn from_bytes(data: &[u8]) -> Result<Self> { Ok(Self { state: Arc::new(Mutex::new(PackageData::open(data)?)) }) }
     pub fn to_bytes(&self) -> Result<Vec<u8>> { self.lock()?.output() }
-    /// The main document's live XML.
-    pub fn main_xml(&self) -> Result<Xml> {
-        let mut state = self.lock()?;
-        let main = state.main.clone();
-        state.load_xml(&main)
-    }
 }
 #[pymethods]
 impl Package {
     #[new]
-    fn py_new(data: &[u8]) -> Result<Self> { Self::from_bytes(data) }
+    pub fn from_bytes(data: &[u8]) -> Result<Self> { Ok(Self { state: Arc::new(Mutex::new(PackageData::open(data)?)) }) }
     #[staticmethod]
     pub fn new() -> Result<Self> { Ok(Self { state: Arc::new(Mutex::new(PackageData::new()?)) }) }
     #[getter]
@@ -693,7 +529,7 @@ impl Package {
     pub fn xml(&self, uri: &str) -> Result<Xml> { self.lock()?.load_xml(uri) }
     pub fn owner(&self, xml: &Xml) -> Result<String> {
         xml.read()?;
-        self.lock()?.loaded.iter().find(|(_, (tree, _))| tree.same_state(xml)).map(|(uri, _)| uri.clone())
+        self.lock()?.loaded.iter().find(|(_, tree)| tree.same_state(xml)).map(|(uri, _)| uri.clone())
             .ok_or_else(|| invalid("Element does not belong to this package"))
     }
     fn read_part<'py>(&self, py: Python<'py>, uri: &str) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &self.lock()?.data(uri)?)) }
@@ -728,11 +564,10 @@ impl Package {
     }
     pub fn remove_relationship(&self, source_uri: &str, relationship_id: &str) -> Result<()> { self.lock()?.remove_relationship(source_uri, relationship_id) }
     pub fn relationship_id(&self, source_uri: &str, target_uri: &str) -> Result<String> { self.lock()?.relationship_id(source_uri, target_uri) }
-    #[pyo3(signature = (item_id, data, schema_uri=None))]
-    pub fn set_custom_xml(&self, item_id: &str, data: &[u8], schema_uri: Option<&str>) -> Result<Part> {
-        let uri = self.lock()?.set_custom_xml(item_id, data, schema_uri)?;
-        self.part(&uri)
-    }
+    #[getter(_next_drawing_id)]
+    pub fn next_drawing_id(&self) -> Result<u32> { Ok(self.lock()?.next_drawing_id) }
+    #[setter(_next_drawing_id)]
+    pub fn set_next_drawing_id(&self, value: u32) -> Result<()> { self.lock()?.next_drawing_id = value; Ok(()) }
     fn bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &py.detach(|| self.to_bytes())?)) }
     #[pyo3(name = "_save")]
     pub fn save(&self, path: &str) -> Result<()> { self.lock()?.save(Path::new(path)) }
@@ -761,8 +596,6 @@ impl Part {
     pub fn xml(&self) -> Result<Xml> { self.check()?.load_xml(&self.uri) }
     fn read_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &self.check()?.data(&self.uri)?)) }
     pub fn replace(&self, data: &[u8]) -> Result<Part> { self.check()?.replace_part(&self.uri, data)?; self.package.part(&self.uri) }
-    #[pyo3(name = "_add_image", signature = (data, content_type=None, width=None, height=None, description=""))]
-    pub fn add_image(&self, data: &[u8], content_type: Option<&str>, width: Option<i64>, height: Option<i64>, description: &str) -> Result<Xml> {
-        crate::images::add(&mut *self.check()?, &self.uri, data, content_type, width, height, description)
-    }
+    #[getter(_package)]
+    pub fn package(&self) -> Package { self.package.clone() }
 }

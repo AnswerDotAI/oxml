@@ -77,8 +77,10 @@ class Element:
 
     def set_attribute(self, uri, local, value, prefix=None):
         "Set an attribute; an unbound `uri` is declared with `prefix`, or else with the SDK's prefix for it."
-        if prefix or not uri: return self._tree.xml.set_attribute(self.node_id, uri, local, value, prefix)
-        self._tree.xml.set_attribute_ns(self.node_id, uri, local, value)
+        if prefix or not uri:
+            self._tree.xml.set_attribute(self.node_id, uri, local, value, prefix)
+            return prefix or ''
+        return self._tree.xml.set_attribute_ns(self.node_id, uri, local, value)
 
     def remove_attribute(self, uri, local): self._tree.xml.remove_attribute(self.node_id, uri, local)
     def insert_xml(self, index, data):
@@ -159,13 +161,6 @@ def _get_type(type_id):
     attrs.update(type_id=type_id, __module__=__name__, __slots__=())
     if is_text: attrs['value'] = _value_property()
     return type(name, (Element,), attrs)
-
-class _Definition:
-    def __init__(self, native): self._native = native
-    @property
-    def element(self): return Tree(self._native.xml)._element(self._native.node_id)
-    @property
-    def id(self): return self._native.id
 
 class Tree:
     "Live Python view of one native XML tree, standalone or owned by a package part."

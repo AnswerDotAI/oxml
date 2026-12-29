@@ -194,11 +194,14 @@ def _comment_types(types):
 
 
 def import_snapshot(source, files):
-    namespaces, typed_ns, typed, schemas, parts, semantics = {}, {}, {}, {}, {}, []
+    namespaces, namespace_versions, typed_ns, typed, schemas, parts, semantics = {}, {}, {}, {}, {}, {}, []
     for path, content in sorted(files.items()):
         if not path.startswith('data/') or not path.endswith('.json'): continue
         def read(kind): return check(json.loads(content), kind, path + '#')
-        if path == 'data/namespaces.json': namespaces = {n['Prefix']: n['Uri'] for n in read('namespace')}
+        if path == 'data/namespaces.json':
+            entries = read('namespace')
+            namespaces = {n['Prefix']: n['Uri'] for n in entries}
+            namespace_versions = {n['Prefix']: n.get('Version', 'Office2007') for n in entries if n['Uri']}
         elif path == 'data/typed/namespaces.json': typed_ns = {n['Prefix']: n['Namespace'] for n in read('typed_namespace')}
         elif path.startswith('data/typed/'): typed.update((obj['Name'], obj) for obj in read('typed'))
         elif path.startswith('data/schemas/'): schemas[path] = read('schema')
@@ -212,8 +215,9 @@ def import_snapshot(source, files):
     types = _types(schemas, typed_ns, typed, primitives.keys() | enums.keys())
     # MS-DOCX 2026 comment-entity extension (post-dates pinned SDK commit).
     namespaces.setdefault('w16cei', 'http://schemas.microsoft.com/office/word/2026/wordml/cei')
+    namespace_versions.setdefault('w16cei', 'Microsoft365')
     _comment_types(types)
-    return {'source': source, 'namespaces': namespaces, 'types': types, 'enums': enums,
+    return {'source': source, 'namespaces': namespaces, 'namespace_versions': namespace_versions, 'types': types, 'enums': enums,
             'parts': parts, 'semantics': semantics, 'simple_types': primitives}
 
 

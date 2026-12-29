@@ -120,26 +120,30 @@ def test_table_cells_compare_locally_beside_changed_paragraphs(accept):
 
 @pytest.mark.parametrize('accept', [False, True])
 def test_hyperlink_targets_and_field_instructions_replace_whole_spans(accept):
-    def linked(target, switches, text):
+    def linked(target, switches, text, anchor):
         doc = document(paragraph(('see the ', ''), ('policy', ''), (' now', '')), paragraph(('read the ', ''), (text, '')))
         doc.hyperlinks.add(doc.story.find('policy'), f'https://example.com/{target}')
         doc.hyperlinks.add(doc.story.find(text), 'https://example.com/guide')
         next(doc.main.xml.elements(w.Body))(e.p(field(f'REF Cap {switches}', '1.1')))
         next(doc.main.xml.elements(w.Body))(paragraph(('keep ', ''), ('link', '')))
         doc.hyperlinks.add(doc.story.find('link'), 'https://example.com/keep')
+        next(doc.main.xml.elements(w.Body))(paragraph(('go ', ''), ('sec', '')))
+        doc.hyperlinks.add(doc.story.find('sec'), 'https://example.com/doc').element.set_attribute(namespace_uris['w'], 'anchor', anchor)
         return doc
-    before = linked('v1', r'\w \h', 'guide')
-    after = linked('v2', r'\r \h', 'guides')
+    before = linked('v1', r'\w \h', 'guide', 's1')
+    after = linked('v2', r'\r \h', 'guides', 's2')
     result = checked_compare(before, after)
     assert result.main.xml.count(w.Hyperlink) == 1  # An unchanged linked paragraph is retained as it was.
-    assert [r.text for r in result.revisions if not r.is_boundary] == ['policy', 'policy', 'guide', 'guides', '1.1', '1.1']
-    assert [f.value for f in result.main.xml.elements(w.FieldCode)] == [' HYPERLINK "https://example.com/v2" ', ' HYPERLINK "https://example.com/guide" ', r' REF Cap \r \h ']
-    assert [f.value for f in result.main.xml.elements(w.DeletedFieldCode)] == [' HYPERLINK "https://example.com/v1" ', r' REF Cap \w \h ']
+    assert [r.text for r in result.revisions if not r.is_boundary] == ['policy', 'policy', 'guide', 'guides', '1.1', '1.1', 'sec', 'sec']
+    assert [f.value for f in result.main.xml.elements(w.FieldCode)] == [
+        ' HYPERLINK "https://example.com/v2" ', ' HYPERLINK "https://example.com/guide" ', r' REF Cap \r \h ', ' HYPERLINK "https://example.com/doc" \\l "s2" ']
+    assert [f.value for f in result.main.xml.elements(w.DeletedFieldCode)] == [
+        ' HYPERLINK "https://example.com/v1" ', r' REF Cap \w \h ', ' HYPERLINK "https://example.com/doc" \\l "s1" ']
     result.revisions.accept_all() if accept else result.revisions.reject_all()
     assert result.story.text == (after if accept else before).story.text
     assert [f.value for f in result.main.xml.elements(w.FieldCode)] == (
-        [' HYPERLINK "https://example.com/v2" ', ' HYPERLINK "https://example.com/guide" ', r' REF Cap \r \h '] if accept else
-        [' HYPERLINK "https://example.com/v1" ', ' HYPERLINK "https://example.com/guide" ', r' REF Cap \w \h '])
+        [' HYPERLINK "https://example.com/v2" ', ' HYPERLINK "https://example.com/guide" ', r' REF Cap \r \h ', ' HYPERLINK "https://example.com/doc" \\l "s2" '] if accept else
+        [' HYPERLINK "https://example.com/v1" ', ' HYPERLINK "https://example.com/guide" ', r' REF Cap \w \h ', ' HYPERLINK "https://example.com/doc" \\l "s1" '])
     assert result.main.xml.count(w.DeletedFieldCode) == 0 and not result.validate()['issues']
 
 @pytest.mark.parametrize('accept', [False, True])
@@ -203,23 +207,29 @@ def test_real_docx_noop_metadata_noise_and_changed_dependency_refusal():
 
 def test_empty_field_insertion_and_existing_revision_refusal():
     before = document(paragraph(('abc', '')))
-    after = Document.from_bytes(before.bytes())
-    next(after.main.xml.elements(w.Paragraph))(e.fldSimple(instr='DATE'))
-    result = compare(before, after, author='Reviewer')
-    assert result.story.text == 'abc￼' and [f.value for f in result.main.xml.elements(w.FieldCode)] == ['DATE']
-    result.revisions.reject_all()
-    assert result.story.text == 'abc' and not result.validate()['issues']
+    for build, expected in [(lambda _: e.fldSimple(instr='DATE'), 'DATE'),
+                            (lambda d: d.hyperlinks.link('https://example.com/empty'), ' HYPERLINK "https://example.com/empty" ')]:
+        after = Document.from_bytes(before.bytes())
+        next(after.main.xml.elements(w.Paragraph))(build(after))
+        result = compare(before, after, author='Reviewer')
+        assert result.story.text == 'abc￼' and [f.value for f in result.main.xml.elements(w.FieldCode)] == [expected]
+        result.revisions.reject_all()
+        assert result.story.text == 'abc' and not result.validate()['issues']
     before.revisions.replace(before.story.find('b'), 'B', author='Other')
     with pytest.raises(NotImplementedError, match='existing revisions'): compare(before, before, author='Reviewer')
 
 def test_break_metadata_and_foreign_xml_whitespace_are_not_silently_discarded():
-    before = document(paragraph(('abc', '')))
+    before = document(paragraph(('abc', 'b'), align='right'), e.tbl(e.tblPr(e.tblStyle(val='a')), e.tblGrid(e.gridCol(w=2000)), e.tr(e.tc(e.p(e.r(e.t('x')))))))
     after = Document.from_bytes(before.bytes())
+    next(after.main.xml.elements(w.Paragraph)).paragraph_id = '0000000A'
+    after.main.xml.xml.declare_namespace(after.main.xml.root.node_id, 'a', namespace_uris['a'])
+    assert not list(checked_compare(before, after).revisions)
     next(after.main.xml.elements(w.Run))(e.br(clear='all'))
     result = compare(before, after, author='Reviewer')
     assert next(result.main.xml.elements(w.Break)).attribute(namespace_uris['w'], 'clear') == 'all'
-    after = Document.from_bytes(before.bytes())
-    for doc, spaces in [(before, ' '), (after, '  ')]:
-        doc.package.add_part('/customXml/item.xml', 'application/xml',
-            f'<x:root xmlns:x="urn:custom" xml:space="preserve"><x:item/>{spaces}</x:root>'.encode())
-    with pytest.raises(NotImplementedError, match='dependencies'): compare(before, after, author='Reviewer')
+    for part, make in [('/customXml/item.xml', lambda v: f'<x:root xmlns:x="urn:custom" xml:space="preserve"><x:item/>{v}</x:root>'),
+                       ('/customXml/mc.xml', lambda v: f'<r xmlns:mc="{namespace_uris["mc"]}" xmlns:x="{v}" mc:Ignorable="x"/>')]:
+        left, right = Document.from_bytes(before.bytes()), Document.from_bytes(before.bytes())
+        for doc, val in [(left, ' ' if 'item' in part else 'urn:a'), (right, '  ' if 'item' in part else 'urn:b')]:
+            doc.package.add_part(part, 'application/xml', make(val).encode())
+        with pytest.raises(NotImplementedError, match='dependencies'): compare(left, right, author='Reviewer')

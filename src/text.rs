@@ -6,6 +6,7 @@ pub const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/mai
 pub const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
 pub const XML: &str = xml::XML_NS;
 pub const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 pub const OPAQUE: &str = "\u{fffc}";
 pub fn name(doc: &Document, id: usize) -> Option<&str> { doc.node(id).ok()?.element().filter(|e| e.name.uri == W).map(|e| e.name.local.as_str()) }
 pub fn container(name: &str) -> bool { matches!(name, "document" | "body" | "hdr" | "ftr" | "footnote" | "endnote" | "comment" | "tbl" | "tr" | "tc") }
@@ -16,6 +17,9 @@ pub(crate) fn marker(name: &str) -> bool {
     )
 }
 pub fn child(doc: &Document, id: usize, local: &str) -> Option<usize> { doc.element_children(id).ok()?.find(|&id| name(doc, id) == Some(local)) }
+pub(crate) fn children<'a>(doc: &'a Document, parent: usize, local: &'a str) -> Result<impl Iterator<Item = usize> + 'a> {
+    Ok(doc.element_children(parent)?.filter(move |&id| name(doc, id) == Some(local)))
+}
 pub fn unique_child(doc: &Document, parent: usize, local: &str) -> Result<Option<usize>> { doc.unique_child(parent, W, local) }
 pub fn inside(doc: &Document, root: usize, mut id: usize) -> Result<()> {
     loop {
@@ -339,7 +343,7 @@ pub fn split_run(doc: &mut Document, run: usize, offset: usize) -> Result<usize>
     Ok(index + 1)
 }
 /// Insert a complex field at `index` in `parent`: the markers and instruction, with `content` moved in as the cached result.
-fn complex_field(doc: &mut Document, parent: usize, index: usize, instruction: &str, flags: &[(&str, String)], content: Vec<usize>) -> Result<()> {
+pub(crate) fn complex_field(doc: &mut Document, parent: usize, index: usize, instruction: &str, flags: &[(&str, String)], content: Vec<usize>) -> Result<()> {
     let marker = |kind: &str| -> Result<Document> {
         let mut run = Document::from_element(word_element("r"));
         let element = run.insert_kind(run.root, 0, NodeKind::Element(word_element("fldChar")))?;
@@ -375,25 +379,6 @@ pub fn expand_field(doc: &mut Document, field: usize) -> Result<()> {
     let content = doc.node(field)?.children.clone();
     complex_field(doc, parent, index, &instruction, &flags, content)?;
     doc.remove(field)
-}
-/// Rewrite a hyperlink as a HYPERLINK field, as Word does when comparing; `url` resolves its `r:id`, an anchor needs none.
-pub fn expand_link(doc: &mut Document, hyperlink: usize, url: Option<&str>) -> Result<()> {
-    let (parent, index) = doc.position(hyperlink)?;
-    let parent = parent.ok_or_else(|| invalid("Hyperlink has no container"))?;
-    let instruction = {
-        let e = doc.node(hyperlink)?.element().ok_or_else(|| invalid("Expected a hyperlink element"))?;
-        if e.attributes.iter().any(|a| a.name.uri == W && matches!(a.name.local.as_str(), "tgtFrame" | "docLocation")) {
-            return Err(unsupported("Hyperlinks with target frames or document locations are unsupported"));
-        }
-        let target = match (url, e.attribute(W, "anchor")) {
-            (Some(url), _) => format!("\"{url}\""), (None, Some(anchor)) => format!("\\l \"{anchor}\""),
-            (None, None) => return Err(invalid("Hyperlink has no target"))
-        };
-        match e.attribute(W, "tooltip") { Some(tip) => format!(" HYPERLINK {target} \\o \"{tip}\" "), None => format!(" HYPERLINK {target} ") }
-    };
-    let content = doc.node(hyperlink)?.children.clone();
-    complex_field(doc, parent, index, &instruction, &[], content)?;
-    doc.remove(hyperlink)
 }
 /// How a boundary at an offset relates to zero-width markers there: an insertion goes before a bookmark's or field's opening marker, a cut inside a field's result stays between its markers, and a whole-field cut takes the markers.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -443,8 +428,8 @@ pub fn preflight(doc: &Document, paragraph_id: usize, projected: &Projection, st
         let contains = start <= field.start && field.end <= end;
         if !(inside || contains || end <= field.start || start >= field.end) { return Err(unsupported("Range crosses a field boundary")); }
     }
-    let ordinary = projected.spans.iter().filter(|s| s.element.is_some_and(|id| name(doc, id) == Some("r") && !history(doc, id)));
-    let template = ordinary.clone().find(|s| s.start <= start && start < s.end || s.start >= start).or_else(|| ordinary.last()).and_then(|s| s.element);
+    let mut ordinary = projected.spans.iter().filter(|s| s.element.is_some_and(|id| name(doc, id) == Some("r") && !history(doc, id)));
+    let template = ordinary.clone().find(|s| s.start <= start && start < s.end || s.start >= start).or_else(|| ordinary.next_back()).and_then(|s| s.element);
     // A range inside a field's result is cut at the result, not before the field's markers, unless the caller takes the whole field.
     let within = !whole && start < end && projected.fields.iter().any(|f| f.result.0 <= start && end <= f.result.1);
     let cut = if start == end { Cut::Insertion } else if within { Cut::Inside } else { Cut::Whole };
@@ -582,7 +567,7 @@ pub fn prepare_replacement(doc: &Document, root: usize, start: usize, end: usize
 
 #[pyclass(name = "NativeStory", module = "oxml._core", from_py_object)]
 #[derive(Clone)]
-pub struct Story { pub xml: Xml, pub element: usize, pub view: View }
+pub struct Story { #[pyo3(get)] pub xml: Xml, #[pyo3(get, name = "element_id")] pub element: usize, pub view: View }
 impl Story {
     pub fn new_native(xml: Xml, element: usize, view: View) -> Result<Self> {
         {
@@ -593,7 +578,18 @@ impl Story {
         Ok(Self { xml, element, view })
     }
     pub fn text_native(&self) -> Result<String> { Ok(projected_text(&paragraphs(&*self.xml.read()?, self.element, self.view)?)) }
-    pub(crate) fn marker_range(&self, start_id: usize, end_id: usize) -> Result<Range> {
+}
+#[pymethods]
+impl Story {
+    #[new]
+    #[pyo3(signature=(xml, element, view="current"))]
+    fn new(xml: Xml, element: usize, view: &str) -> Result<Self> { Self::new_native(xml, element, View::parse(view)?) }
+    #[getter]
+    fn view(&self) -> &'static str { self.view.label() }
+    #[getter]
+    fn text(&self, py: Python<'_>) -> Result<String> { py.detach(|| self.text_native()) }
+    pub fn element_text(&self, element_id: usize) -> Result<String> { Ok(paragraph(&*self.xml.read()?, element_id, self.view)?.text) }
+    pub fn marker_range(&self, start_id: usize, end_id: usize) -> Result<Range> {
         let doc = self.xml.read()?;
         if !name(&doc, start_id).is_some_and(marker) || !name(&doc, end_id).is_some_and(marker) {
             return Err(invalid("Expected a zero-width Word marker in this story"));
@@ -603,20 +599,6 @@ impl Story {
         if start > end { return Err(invalid("Range positions are outside the story")); }
         Ok(Range { story: self.clone(), start, end, revision: doc.revision() })
     }
-}
-#[pymethods]
-impl Story {
-    #[new]
-    #[pyo3(signature=(xml, element, view="current"))]
-    fn new(xml: Xml, element: usize, view: &str) -> Result<Self> { Self::new_native(xml, element, View::parse(view)?) }
-    #[getter]
-    fn xml(&self) -> Xml { self.xml.clone() }
-    #[getter]
-    fn element_id(&self) -> usize { self.element }
-    #[getter]
-    fn view(&self) -> &'static str { self.view.label() }
-    #[getter]
-    fn text(&self, py: Python<'_>) -> Result<String> { py.detach(|| self.text_native()) }
     pub fn range(&self, start: usize, end: usize) -> Result<Range> {
         let doc = self.xml.read()?;
         if start > end { return Err(invalid("Range positions are outside the story")); }
@@ -648,7 +630,7 @@ impl Story {
 }
 #[pyclass(name = "NativeRange", module = "oxml._core", from_py_object)]
 #[derive(Clone)]
-pub struct Range { pub story: Story, pub start: usize, pub end: usize, pub revision: u64 }
+pub struct Range { #[pyo3(get)] pub story: Story, #[pyo3(get)] pub start: usize, #[pyo3(get)] pub end: usize, pub revision: u64 }
 impl Range {
     pub fn check(&self) -> Result<()> {
         let doc = self.story.xml.read()?;
@@ -710,12 +692,6 @@ impl Range {
     #[new]
     fn new(story: Story, start: usize, end: usize) -> Result<Self> { story.range(start, end) }
     #[getter]
-    fn story(&self) -> Story { self.story.clone() }
-    #[getter]
-    fn start(&self) -> usize { self.start }
-    #[getter]
-    fn end(&self) -> usize { self.end }
-    #[getter]
     fn text(&self, py: Python<'_>) -> Result<String> { self.check()?; py.detach(|| self.story.text_native().map(|s| slice(&s, self.start, self.end))) }
     #[getter]
     fn paragraph_id(&self) -> Result<usize> {
@@ -729,8 +705,31 @@ impl Range {
         Err(Error::Invalid("Range spans paragraphs".into()))
     }
     fn replace(&self, py: Python<'_>, text: &str) -> Result<Self> { py.detach(|| self.replace_native(text)) }
+    #[pyo3(signature=(root=None, anchor=false))]
+    fn check_edit(&self, root: Option<usize>, anchor: bool) -> Result<()> {
+        self.editable()?;
+        let doc = self.story.xml.read()?;
+        let selected = self.selection(&doc, anchor)?;
+        if let Some(root) = root { inside(&doc, root, selected.paragraph)?; }
+        Ok(())
+    }
+    #[pyo3(signature=(anchor=false))]
+    fn isolate(&self, anchor: bool) -> Result<(usize, usize, usize, Vec<usize>)> {
+        self.editable()?;
+        let selected = self.selection(&*self.story.xml.read()?, anchor)?;
+        let isolated = self.story.xml.edit(|doc| isolate(doc, selected, false))?;
+        Ok((isolated.paragraph, isolated.index, isolated.stop, isolated.runs))
+    }
 }
 #[pyfunction]
 pub fn split(xml: &Xml, paragraph: usize, offset: usize) -> Result<(usize, usize)> { xml.edit(|doc| split_paragraph(doc, paragraph, offset)) }
 #[pyfunction]
 pub fn join_pair(xml: &Xml, first: usize, second: usize) -> Result<usize> { xml.edit(|doc| join_paragraphs(doc, first, second)) }
+#[pyfunction]
+pub fn check_context(xml: &Xml, id: usize) -> Result<()> { context(&*xml.read()?, id) }
+#[pyfunction]
+pub fn has_revisions(xml: &Xml, id: usize) -> Result<bool> {
+    let doc = xml.read()?;
+    let found = doc.descendants(id)?.any(|n| revision_name(&doc, n).is_some());
+    Ok(found)
+}

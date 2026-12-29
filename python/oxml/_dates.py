@@ -1,7 +1,13 @@
-"""Marshal Python datetimes; the native review implementation validates timestamps."""
-from datetime import datetime
+"Marshal and format Python datetimes for WordprocessingML reviews, comments, and properties."
+from datetime import datetime, timezone
 
-def lexical(date):
-    if date is None: return None
-    if not isinstance(date, datetime): raise ValueError('date requires a timezone-aware datetime')
-    return date.isoformat()
+def _aware(date):
+    if not isinstance(date, datetime) or date.tzinfo is None or date.utcoffset() is None:
+        raise ValueError('date requires a timezone-aware datetime')
+    return date
+
+def lexical(date): return None if date is None else _aware(date).isoformat()
+
+def utc_timestamp(date=None):
+    date = datetime.now(timezone.utc) if date is None else _aware(date).astimezone(timezone.utc)
+    return date.isoformat().replace('+00:00', 'Z')

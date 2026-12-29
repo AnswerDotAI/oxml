@@ -1,17 +1,30 @@
 //! Selected subtree import with per-operation dependency and identifier maps.
 use crate::{
-    definitions::{children, find_id, set_word_attribute, word_attribute}, error::{invalid, unique, unsupported, Result}, images::WP, links::HYPERLINK,
-    package::{Package, PackageData, Relationship}, package_schema::{declared, story_parts}, schema::{insertion_position, MC},
-    text::{self, unique_child, R, W, W14}, xml::{Attribute, Document, Element, Xml}
+    error::{invalid, unique, unsupported, Result}, package::{Package, PackageData, Relationship}, package_schema::{declared, story_parts},
+    schema::{insertion_position, MC}, text::{self, children, unique_child, HYPERLINK, R, W, W14}, xml::{Attribute, Document, Element, Xml}
 };
 use pyo3::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
 const PIC: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const O: &str = "urn:schemas-microsoft-com:office:office";
 const STYLES: &str = "StyleDefinitionsPart";
 const NUMBERING: &str = "NumberingDefinitionsPart";
+fn set_word_attribute(doc: &mut Document, id: usize, local: &str, value: &str) -> Result<()> {
+    if doc.attribute(id, W, local) != Some(value) { doc.set_attribute_ns(id, W, local, value, "w")?; }
+    Ok(())
+}
+fn find_id(doc: &Document, root: usize, local: &str, attr: &str, value: i64) -> Result<Option<usize>> {
+    let mut found = None;
+    for id in children(doc, root, local)? {
+        let n: i64 =
+            doc.attribute(id, W, attr).ok_or_else(|| invalid(format!("Missing {attr}")))?.trim().parse().map_err(|_| invalid(format!("Invalid {attr}")))?;
+        if n == value && found.replace(id).is_some() { return Err(invalid(format!("Multiple {local} IDs"))); }
+    }
+    Ok(found)
+}
 fn integer(value: Option<&str>, radix: u32) -> Result<i64> {
     i64::from_str_radix(value.ok_or_else(|| invalid("Missing imported identifier"))?, radix).map_err(|_| invalid("Invalid imported identifier"))
 }
@@ -70,18 +83,16 @@ fn identifiers(e: &Element) -> impl Iterator<Item = (&'static Identifier, &str)>
 /// Names and identifiers already taken in the destination.
 #[derive(Default)]
 struct Used {
-    style_ids: HashSet<String>, style_names: HashSet<String>, bookmark_names: HashSet<String>, parts: HashSet<String>, ids: HashMap<&'static str, HashSet<i64>>,
-    min_drawing: i64
+    style_ids: HashSet<String>, style_names: HashSet<String>, bookmark_names: HashSet<String>, ids: HashMap<&'static str, HashSet<i64>>, min_drawing: i64
 }
 impl Used {
     fn new(destination: &mut PackageData) -> Result<Self> {
-        let mut used = Self { parts: destination.part_names().into_iter().map(|name| name.to_lowercase()).collect(),
-            min_drawing: i64::from(destination.next_drawing_id).max(1), ..Default::default() };
+        let mut used = Self { min_drawing: i64::from(destination.next_drawing_id).max(1), ..Default::default() };
         if let Some((_, xml)) = declared(destination, STYLES, false)? {
             let doc = xml.read()?;
             for id in children(&doc, doc.root, "style")? {
-                used.style_ids.extend(word_attribute(&doc, id, "styleId").map(str::to_owned));
-                used.style_names.extend(unique_child(&doc, id, "name")?.and_then(|id| word_attribute(&doc, id, "val")).map(str::to_owned));
+                used.style_ids.extend(doc.attribute(id, W, "styleId").map(str::to_owned));
+                used.style_names.extend(unique_child(&doc, id, "name")?.and_then(|id| doc.attribute(id, W, "val")).map(str::to_owned));
             }
         }
         let mut parts = story_parts(destination)?;
@@ -109,46 +120,63 @@ impl Used {
 
 #[derive(Clone, Copy, Hash, Eq, Ord, PartialEq, PartialOrd)]
 enum Kind { Content, Styles, Numbering }
-impl Kind {
-    fn part(self) -> &'static str { match self { Self::Styles => STYLES, Self::Numbering => NUMBERING, Self::Content => unreachable!() } }
-}
-struct Entry { kind: Kind, uri: String, doc: Document }
 #[derive(Default)]
 struct Bookmark { id: String, name: Option<(String, String)>, starts: usize, ends: usize }
-struct Image { uri: String, content_type: String, data: Vec<u8> }
 /// A relationship ID as content uses it: the source part, the destination it moves to, and the ID.
 type RelationshipKey = (String, Kind, String);
 struct Import<'a> {
-    source: &'a mut PackageData, destination: &'a mut PackageData, used: Used, entries: Vec<Entry>, styles: HashMap<String, String>,
-    nums: HashMap<(&'static str, i64), String>, bookmarks: HashMap<(String, i64), Bookmark>,
+    source: &'a mut PackageData, destination: &'a mut PackageData, used: Used, entries: BTreeMap<Kind, Vec<(String, Document)>>,
+    styles: HashMap<String, String>, nums: HashMap<(&'static str, i64), String>, bookmarks: HashMap<(String, i64), Bookmark>,
     // Ordered, so the same import always writes the same relationship IDs and part order.
-    relationships: BTreeMap<RelationshipKey, (Relationship, String)>, images: BTreeMap<String, Image>, definitions: HashMap<Kind, (String, Xml)>,
+    relationships: BTreeMap<RelationshipKey, (Relationship, String)>, images: BTreeMap<String, (String, Vec<u8>)>, definitions: HashMap<Kind, (String, Xml)>,
 }
 fn is_relationship(attr: &Attribute) -> bool { attr.name.uri == R || attr.name.expanded() == (O, "relid") }
+
+fn add_image(destination: &mut PackageData, source: &str, content_type: &str, data: &[u8]) -> Result<String> {
+    let base = source.rsplit('/').next().unwrap();
+    let (stem, ext) = base.rfind('.').map_or((base, ""), |i| base.split_at(i));
+    let dir = destination.main_part().rsplit_once('/').map_or("", |(d, _)| d);
+    let uri = destination.unused_uri(|n| if n == 0 { format!("{dir}/media/{stem}{ext}") } else { format!("{dir}/media/{stem}_{n}{ext}") });
+    destination.add_part(&uri, content_type, data)?;
+    Ok(uri)
+}
+
+fn rewrite_rels(batch: &mut [(String, Document)], by_uri: Option<&HashMap<String, HashMap<String, String>>>) -> Result<()> {
+    let Some(by_uri) = by_uri else { return Ok(()) };
+    for (uri, doc) in batch {
+        let Some(map) = by_uri.get(uri) else { continue };
+        for id in doc.element_ids() {
+            let updates: Vec<_> = doc.element(id)?.attributes.iter().filter(|a| is_relationship(a))
+                .map(|a| (a.name.uri.clone(), a.name.local.clone(), map[&a.value].as_str())).collect();
+            for (u, l, v) in updates { doc.set_attribute(id, &u, &l, v, None)?; }
+        }
+    }
+    Ok(())
+}
 
 impl<'a> Import<'a> {
     fn new(source: &'a mut PackageData, destination: &'a mut PackageData) -> Result<Self> {
         let used = Used::new(destination)?;
-        Ok(Self { source, destination, used, entries: Vec::new(), styles: HashMap::new(), nums: HashMap::new(), bookmarks: HashMap::new(),
+        Ok(Self { source, destination, used, entries: BTreeMap::new(), styles: HashMap::new(), nums: HashMap::new(), bookmarks: HashMap::new(),
             relationships: BTreeMap::new(), images: BTreeMap::new(), definitions: HashMap::new() })
     }
 
-    fn definition(&mut self, kind: Kind) -> Result<(String, Xml)> {
+    fn definition(&mut self, kind: Kind, part: &'static str) -> Result<(String, Xml)> {
         if !self.definitions.contains_key(&kind) {
-            let part = declared(self.source, kind.part(), false)?.ok_or_else(|| invalid(format!("Missing {} part", kind.part())))?;
-            self.definitions.insert(kind, part);
+            let found = declared(self.source, part, false)?.ok_or_else(|| invalid(format!("Missing {part} part")))?;
+            self.definitions.insert(kind, found);
         }
         Ok(self.definitions[&kind].clone())
     }
 
     fn style(&mut self, ident: &str) -> Result<String> {
         if let Some(mapped) = self.styles.get(ident) { return Ok(mapped.clone()); }
-        let (uri, xml) = self.definition(Kind::Styles)?;
+        let (uri, xml) = self.definition(Kind::Styles, STYLES)?;
         let mut copy = {
             let doc = xml.read()?;
-            let id = unique(
-                children(&doc, doc.root, "style")?.filter(|&id| word_attribute(&doc, id, "styleId") == Some(ident)), format!("Ambiguous style {ident}"))?
-            .ok_or_else(|| invalid(format!("Missing style {ident}")))?;
+            let id =
+                unique(children(&doc, doc.root, "style")?.filter(|&id| doc.attribute(id, W, "styleId") == Some(ident)), format!("Ambiguous style {ident}"))?
+                    .ok_or_else(|| invalid(format!("Missing style {ident}")))?;
             detach(&doc, id)?
         };
         let mapped = fresh(ident, &mut self.used.style_ids, usize::MAX);
@@ -157,7 +185,7 @@ impl<'a> Import<'a> {
         set_word_attribute(&mut copy, root, "styleId", &mapped)?;
         copy.remove_attribute(root, W, "default")?;
         if let Some(name) = unique_child(&copy, root, "name")? {
-            let value = word_attribute(&copy, name, "val").ok_or_else(|| invalid("Style name has no value"))?;
+            let value = copy.attribute(name, W, "val").ok_or_else(|| invalid("Style name has no value"))?;
             let value = fresh(value, &mut self.used.style_names, usize::MAX);
             set_word_attribute(&mut copy, name, "val", &value)?;
         }
@@ -170,7 +198,7 @@ impl<'a> Import<'a> {
         if local == "num" && ident == 0 { return Ok("0".into()); }
         if let Some(mapped) = self.nums.get(&(local, ident)) { return Ok(mapped.clone()); }
         let (attr, kind) = if local == "num" { ("numId", "num") } else { ("abstractNumId", "abstract") };
-        let (uri, xml) = self.definition(Kind::Numbering)?;
+        let (uri, xml) = self.definition(Kind::Numbering, NUMBERING)?;
         let mut copy = {
             let doc = xml.read()?;
             detach(&doc, find_id(&doc, doc.root, local, attr, ident)?.ok_or_else(|| invalid(format!("Missing {local} numbering definition")))?)?
@@ -183,21 +211,6 @@ impl<'a> Import<'a> {
         Ok(mapped)
     }
 
-    /// Choose an unused destination part for the image at `source`, copying each image once.
-    fn image(&mut self, source: String) -> Result<String> {
-        if let Some(image) = self.images.get(&source) { return Ok(image.uri.clone()); }
-        if !self.source.relationships(&source)?.is_empty() { return Err(unsupported("Image has additional package dependencies")); }
-        let base = source.rsplit('/').next().unwrap();
-        let (stem, extension) = base.rsplit_once('.').map_or((base, String::new()), |(stem, extension)| (stem, format!(".{extension}")));
-        let directory = self.destination.main_part().rsplit_once('/').map_or("", |(directory, _)| directory);
-        let stem = format!("{directory}/media/{stem}");
-        let name = |n| if n == 0 { format!("{stem}{extension}") } else { format!("{stem}_{n}{extension}") };
-        let uri = (0..).map(name).find(|uri| self.used.parts.insert(uri.to_lowercase())).unwrap();
-        let image = Image { uri: uri.clone(), content_type: self.source.content_type(&source)?, data: self.source.data(&source)? };
-        self.images.insert(source, image);
-        Ok(uri)
-    }
-
     fn relationship(&mut self, key: RelationshipKey) -> Result<()> {
         if self.relationships.contains_key(&key) { return Ok(()); }
         let (uri, _, ident) = &key;
@@ -206,15 +219,21 @@ impl<'a> Import<'a> {
         let image = relationship.kind == format!("{R}/image");
         if !image && relationship.kind != HYPERLINK { return Err(unsupported(format!("Unsupported imported relationship: {}", relationship.kind))); }
         let target = if relationship.mode != "Internal" { relationship.target.clone() }
-        else if image { self.image(self.source.relationship_target(uri, &relationship.target)?)? }
-        else { return Err(unsupported("Internal hyperlink package targets are unsupported")); };
+        else if image {
+            let src = self.source.relationship_target(uri, &relationship.target)?;
+            if !self.images.contains_key(&src) {
+                if !self.source.relationships(&src)?.is_empty() { return Err(unsupported("Image has additional package dependencies")); }
+                self.images.insert(src.clone(), (self.source.content_type(&src)?, self.source.data(&src)?));
+            }
+            src
+        } else { return Err(unsupported("Internal hyperlink package targets are unsupported")); };
         self.relationships.insert(key, (relationship, target));
         Ok(())
     }
 
     /// Add a copy from the part `uri`, giving it unused identifiers and adding the definitions it refers to after it.
     fn add(&mut self, mut doc: Document, uri: &str, kind: Kind) -> Result<()> {
-        let position = self.entries.len();
+        let position = self.entries.get(&kind).map_or(0, Vec::len);
         for id in doc.element_ids() {
             let e = doc.element(id)?.clone();
             let name = e.name.expanded();
@@ -254,7 +273,7 @@ impl<'a> Import<'a> {
             }
             for attr in e.attributes.iter().filter(|a| is_relationship(a)) { self.relationship((uri.to_string(), kind, attr.value.clone()))?; }
         }
-        self.entries.insert(position, Entry { kind, uri: uri.to_string(), doc });
+        self.entries.entry(kind).or_default().insert(position, (uri.to_string(), doc));
         Ok(())
     }
 
@@ -266,10 +285,10 @@ impl<'a> Import<'a> {
             let (old, new) = bookmark.name.as_ref().unwrap();
             if names.insert(old.as_str(), new).is_some() { return Err(invalid("Ambiguous imported bookmark name")); }
         }
-        for Entry { doc, .. } in &mut self.entries {
+        for (_, doc) in self.entries.values_mut().flatten() {
             for id in doc.element_ids() {
                 if text::name(doc, id) != Some("hyperlink") || doc.attribute(id, R, "id").is_some() { continue; }
-                let Some(anchor) = word_attribute(doc, id, "anchor") else { continue };
+                let Some(anchor) = doc.attribute(id, W, "anchor") else { continue };
                 let new = names.get(anchor).ok_or_else(|| unsupported("Internal hyperlink target is outside the imported content"))?;
                 set_word_attribute(doc, id, "anchor", new)?;
             }
@@ -277,40 +296,37 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    fn finish(mut self, target: (String, Xml, usize), mut index: usize) -> Result<Vec<usize>> {
+    fn finish(mut self, target: (String, Xml, usize), index: usize) -> Result<Vec<usize>> {
         self.map_anchors()?;
         // Dependencies and unsupported structures were checked on selected-subtree copies, not live destination content.
         let mut targets = HashMap::from([(Kind::Content, target)]);
-        for kind in [Kind::Styles, Kind::Numbering] {
-            if self.entries.iter().any(|entry| entry.kind == kind) {
-                let (uri, xml) = declared(self.destination, kind.part(), true)?.unwrap();
+        for (kind, part) in [(Kind::Styles, STYLES), (Kind::Numbering, NUMBERING)] {
+            if self.entries.contains_key(&kind) {
+                let (uri, xml) = declared(self.destination, part, true)?.unwrap();
                 let root = xml.root()?;
                 targets.insert(kind, (uri, xml, root));
             }
         }
-        for image in self.images.values() { self.destination.add_part(&image.uri, &image.content_type, &image.data)?; }
-        let mut idents = HashMap::new();
-        for (key, (relationship, target)) in self.relationships {
-            let ident = self.destination.add_relationship(&targets[&key.1].0, &relationship.kind, &target, &relationship.mode, None)?;
-            idents.insert(key, ident);
+        let image_uris: HashMap<_, _> =
+            self.images.into_iter().map(|(s, (ct, d))| Ok((s.clone(), add_image(self.destination, &s, &ct, &d)?))).collect::<Result<_>>()?;
+        let mut idents: HashMap<Kind, HashMap<String, HashMap<String, String>>> = HashMap::new();
+        for ((src, kind, id), (rel, target)) in self.relationships {
+            let target = if rel.mode == "Internal" { &image_uris[&target] } else { &target };
+            let ident = self.destination.add_relationship(&targets[&kind].0, &rel.kind, target, &rel.mode, None)?;
+            idents.entry(kind).or_default().entry(src).or_default().insert(id, ident);
         }
         let mut result = Vec::new();
-        for Entry { kind, uri, mut doc } in self.entries {
-            for id in doc.element_ids() {
-                for Attribute { name, value } in doc.element(id)?.attributes.iter().filter(|a| is_relationship(a)).cloned().collect::<Vec<_>>() {
-                    doc.set_attribute(id, &name.uri, &name.local, &idents[&(uri.clone(), kind, value)], None)?;
-                }
-            }
+        for (kind, mut batch) in self.entries {
+            rewrite_rels(&mut batch, idents.get(&kind))?;
             let (_, xml, parent) = &targets[&kind];
-            let inserted = xml.edit(|target| {
-                let (uri, local) = doc.element(doc.root)?.name.expanded();
-                let position = if kind == Kind::Content { index } else { insertion_position(target, *parent, uri, local)? };
-                text::attach(target, *parent, position, &doc)
+            let added = xml.edit(|doc| {
+                batch.iter().enumerate().map(|(i, (_, item))| {
+                    let pos = if kind == Kind::Content { index + i }
+                    else { let (u, l) = item.element(item.root)?.name.expanded(); insertion_position(doc, *parent, u, l)? };
+                    text::attach(doc, *parent, pos, item)
+                }).collect::<Result<Vec<_>>>()
             })?;
-            if kind == Kind::Content {
-                result.push(inserted);
-                index += 1;
-            }
+            if kind == Kind::Content { result = added; }
         }
         if self.destination.next_drawing_id > 0 { self.destination.next_drawing_id = u32::try_from(self.used.min_drawing).unwrap_or(u32::MAX); }
         Ok(result)

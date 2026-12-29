@@ -100,8 +100,13 @@ def test_foreign_ranges_and_claimed_owners_cannot_change_relationships():
     claimed = Story(foreign.story.element, part_uri=doc.main.uri)
     with pytest.raises(ValueError): Hyperlinks(doc.package, claimed).add(claimed.find('text'), 'https://example.com/')
     with pytest.raises(ValueError): doc.bookmarks.add(foreign.story.find('text'), 'wrong')
+    with pytest.raises(ValueError): doc.bookmarks.add(doc.story.find('text'), 'bad\x00name')
     assert [d.bytes() for d in docs] == before
     link = doc.hyperlinks.add(doc.story.find('text'), 'https://example.com/')
+    with_link = doc.bytes()
+    for bad_target in ('https://example.com/bad url', '#bad\x00anchor'):
+        with pytest.raises(ValueError): link.target = bad_target
+        assert doc.bytes() == with_link
     ident = link.element.attribute(R, 'id')
     next(doc.main.xml.elements(w.Paragraph)).set_attribute('', 'opaque-reference', ident)
     link.remove()

@@ -1,8 +1,8 @@
 //! Imported part declarations: discovery, creation, stories and package validation.
-use crate::definitions::children;
 use crate::error::{invalid, unique, unsupported, Result};
 use crate::package::{Package, PackageData, Part, Relationship};
-use crate::schema::{analyze_tree, arr, available, check_target, expanded, prefix_of, rank, reference_parts, s, schema, Report};
+use crate::schema::{analyze_tree, arr, available, check_target, expanded, namespace, prefix_of, rank, reference_parts, s, schema, Report};
+use crate::text;
 use crate::xml::{Document, Element, Xml};
 use pyo3::prelude::*;
 use serde_json::{json, Value};
@@ -45,11 +45,12 @@ fn part_index() -> &'static PartIndex {
 }
 fn rules(name: Option<&str>) -> &'static PartRules { part_index().rules.get(name.unwrap_or("")).unwrap_or(&part_index().empty) }
 pub fn part_root(name: &str) -> Result<RootName> {
+    if name == "CoreFilePropertiesPart" { return Ok((namespace("cp"), "coreProperties")); }
     part_index().roots.get(name).copied().flatten().ok_or_else(|| unsupported(format!("No unambiguous XML root descriptor for {name}")))
 }
 
 /// The one part that `source` relates to as the declared part `name`, with its checked XML. `create` adds a missing part.
-pub(crate) fn related_part(package: &mut PackageData, source: &str, name: &str, root: Result<RootName>, create: bool) -> Result<Option<(String, Xml)>> {
+fn related_part(package: &mut PackageData, source: &str, name: &str, root: Result<RootName>, create: bool) -> Result<Option<(String, Xml)>> {
     let info = part(Some(name));
     let relation = unique(
         package.relationships(source)?.into_iter().filter(|r| r.canonical_kind() == s(&info["RelationshipType"])), format!("Ambiguous {name} relationship"))?;
@@ -64,12 +65,14 @@ pub(crate) fn related_part(package: &mut PackageData, source: &str, name: &str, 
     if !expected || package.content_type(&uri)? != s(&info["ContentType"]) { return Err(invalid(format!("Unexpected {name} part structure"))); }
     Ok(Some((uri, xml)))
 }
-/// The main document's one part of this declared kind.
-pub fn declared(package: &mut PackageData, name: &str, create: bool) -> Result<Option<(String, Xml)>> {
+/// One part of this declared kind related from `source` (defaulting to the main document part).
+fn declared_from(package: &mut PackageData, source: Option<&str>, name: &str, create: bool) -> Result<Option<(String, Xml)>> {
     if part(Some(name)).is_null() { return Err(invalid(format!("Unknown declared part {name}"))); }
-    let main = package.main_part().to_string();
-    related_part(package, &main, name, part_root(name), create)
+    let owner = match source { Some(source) => source.to_string(), None => package.main_part().to_string() };
+    related_part(package, &owner, name, part_root(name), create)
 }
+/// The main document's one part of this declared kind.
+pub fn declared(package: &mut PackageData, name: &str, create: bool) -> Result<Option<(String, Xml)>> { declared_from(package, None, name, create) }
 
 /// `uri` is the internal target, unless `unresolved` says why it has none.
 struct RelatedPart { relationship: Relationship, uri: Option<String>, unresolved: Option<String>, name: Option<&'static str> }
@@ -144,7 +147,8 @@ pub fn story_nodes(package: &mut PackageData) -> Result<Vec<(String, usize)>> {
     let mut stories = Vec::new();
     for (uri, container, xml) in story_entries(package)? {
         let doc = xml.read()?;
-        if let Some(local) = container { stories.extend(children(&doc, doc.root, local)?.map(|id| (uri.clone(), id))); } else { stories.push((uri, doc.root)); }
+        if let Some(local) = container { stories.extend(text::children(&doc, doc.root, local)?.map(|id| (uri.clone(), id))); }
+        else { stories.push((uri, doc.root)); }
     }
     Ok(stories)
 }
@@ -175,13 +179,14 @@ impl Validation<'_> {
     /// Check which parts `entry` relates to, how many of each kind, and their content types.
     fn check_relationships(&mut self, package: &mut PackageData, entry: &Entry) {
         if let Some(error) = &entry.unreadable { self.unread(entry, "relationship-xml", json!({"part_uri":entry.uri,"error":error})); }
-        for rel in &entry.relationships {
-            let (relationship, Some(error)) = (&rel.relationship, &rel.unresolved) else { continue };
-            self.unread(
-                entry, "relationship-target", json!({"part_uri":entry.uri,"relationship_id":relationship.id,"target":relationship.target,"error":error}));
-        }
         let rules = rules(entry.name);
         for rel in &entry.relationships {
+            if let Some(error) = &rel.unresolved {
+                self.unread(
+                    entry, "relationship-target",
+                    json!({"part_uri":entry.uri,"relationship_id":rel.relationship.id,"target":rel.relationship.target,"error":error}));
+                continue;
+            }
             let (kind, Some(uri)) = (rel.relationship.kind.as_str(), &rel.uri) else { continue };
             let actual = package.content_type(uri);
             let rule_info = rules.get(kind);
@@ -264,9 +269,9 @@ pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
 }
 
 #[pyfunction]
-#[pyo3(signature=(package, name, create=false))]
-pub fn declared_part(package: &Package, name: &str, create: bool) -> Result<Option<Part>> {
-    let found = declared(&mut *package.lock()?, name, create)?;
+#[pyo3(signature=(package, name, create=false, source=None))]
+pub fn declared_part(package: &Package, name: &str, create: bool, source: Option<&str>) -> Result<Option<Part>> {
+    let found = declared_from(&mut *package.lock()?, source, name, create)?;
     found.map(|(uri, _)| package.part(&uri)).transpose()
 }
 
