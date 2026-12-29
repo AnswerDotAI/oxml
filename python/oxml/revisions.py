@@ -15,12 +15,10 @@ assert doc.story.text == 'fourteen days'
 # - title: Tracked changes
 from . import _core
 from ._dates import lexical
-from .build import _bytes
-from .model import namespace_uris
+from .build import _W, _bytes
 from .text import Range, Story
 
 __all__ = ['Revisions', 'Revision']
-_W = namespace_uris['w']
 
 class Revisions:
     "Inspect and edit tracked changes in one `Story`; unsupported revision families are refused."

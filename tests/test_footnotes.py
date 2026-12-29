@@ -1,8 +1,12 @@
 "Footnote creation, live referencing and removal, with Word's separator notes and styles."
+import pytest
 from oxml import Document, e, w
 
 def test_footnotes_create_reference_and_delete():
     doc = Document.new()
+    before = doc.bytes()
+    with pytest.raises(ValueError, match='Multiple pPr'): doc.footnotes.create([e.p(e.pPr(), e.pPr())])
+    assert doc.bytes() == before
     body = next(doc.main.xml.elements(w.Body))
     paragraph = body(e.p(e.r(e.t('Payment is due on a Business Day.'))))
     live = doc.footnotes.add(doc.story.find('Business Day'), '  Any day other than a Saturday, Sunday or public holiday.')
@@ -27,3 +31,6 @@ def test_footnotes_create_reference_and_delete():
     no_sep = Document.from_bytes(reopened.bytes())
     before = no_sep.bytes()
     assert [n.id for n in no_sep.footnotes] == [2, 3] and no_sep.footnotes[2].id == 2 and no_sep.bytes() == before
+    p = next(no_sep.main.xml.elements(w.Paragraph))
+    p(e.footnoteReference(id=3), index=0)
+    assert no_sep.footnotes[3].delete() == 1 and p.node_id and p.parent is not None

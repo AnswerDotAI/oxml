@@ -1,6 +1,6 @@
 """Selected SDK MC assertions, adapted to validation without destructive XML processing."""
 import pytest
-from oxml import Tree, w
+from oxml import Tree, namespace_uris, w
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 W14 = 'http://schemas.microsoft.com/office/word/2010/wordml'
@@ -29,9 +29,12 @@ def test_sdk_content_error_is_in_selected_branch(target, child):
 @pytest.mark.parametrize('target, requires, second, selected', [
     ('Office2007', 'w14', 'w', 1), ('Office2010', 'w14', 'w', 0), ('Microsoft365', 'w14 x', 'w', 1),
     ('Microsoft365', 'x', 'w', 1), ('Microsoft365', 'alias', 'w', 0), ('Office2007', 'w14', 'w14', 2),
-    ('Office2007', '', 'w14', 2)])
+    ('Office2007', '', 'w14', 2), ('Office2007', 'r', 'w', 0), ('Office2007', 'x14ac', 'w', 1),
+    ('Office2010', 'x14ac', 'w', 0), ('Office2019', 'w16sdtdh', 'w', 1), ('Office2021', 'w16sdtdh', 'w', 0),
+    ('Office2021', 'w16du', 'w', 1), ('Microsoft365', 'w16du', 'w', 0)])
 def test_first_choice_requires_every_namespace(target, requires, second, selected):
-    tree = paragraph(f'<mc:AlternateContent><mc:Choice xmlns:alias="{W14}" Requires="{requires}">'
+    extra = ' '.join(f'xmlns:{p}="{namespace_uris[p]}"' for p in ('r', 'x14ac', 'w16sdtdh', 'w16du'))
+    tree = paragraph(f'<mc:AlternateContent><mc:Choice xmlns:alias="{W14}" {extra} Requires="{requires}">'
                      f'<w:r w:rsidR="first"/></mc:Choice><mc:Choice Requires="{second}"><w:r w:rsidR="second"/></mc:Choice>'
                      '<mc:Fallback><w:r w:rsidR="fallback"/></mc:Fallback></mc:AlternateContent>')
     runs = list(tree.elements(w.Run))

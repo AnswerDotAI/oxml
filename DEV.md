@@ -12,22 +12,20 @@ Run `maturin develop` after Rust or embedded-descriptor changes to refresh the i
 
 ## Architecture
 
-**One native owner of document state, one implementation of document rules, and thin Python bindings.** The Rust core is usable directly without initializing Python:
+**One native owner of document state, Rust for hot-path XML/OPC/schema/text/revision/compare/import work, and Python authoring helpers over `E`/`Element`/`Package`.** The Rust core is usable directly without initializing Python:
 
 * `src/xml.rs` stores ordered XML nodes in a mutable arena. Elements that declare no namespaces share their parent's binding list. It parses with quick-xml's decoding reader and checks XML well-formedness. Standalone trees, package parts and OPC control XML all use this editor and serializer.
-* `src/package.rs` owns ZIP/OPC packages and their loaded XML trees. Cloned handles share native state; reads and saving see edits without Python caches or flushing. Replacement/removal invalidates native part and XML handles. Content types and relationship files are parsed once, edited in place and serialized with the other loaded parts. It also manages custom XML datastores.
-* `src/schema.rs` interprets imported SDK types, content models, lexical constraints, versions and semantic rules. It also resolves contextual types, checks typed properties and determines insertion positions.
+* `src/package.rs` owns ZIP/OPC packages and their loaded XML trees. Cloned handles share native state; reads and saving see edits without Python caches or flushing. Replacement/removal invalidates native part and XML handles. Content types and relationship files are parsed once, edited in place and serialized with the other loaded parts.
+* `src/schema.rs` interprets imported SDK types, content models, lexical constraints, versions and semantic rules. It also resolves contextual types, checks typed properties and flat setting attributes, and determines insertion positions.
 * `src/package_schema.rs` shares declared-part discovery and relationship traversal between validation, story enumeration and document operations.
 * `src/text.rs` provides story projections, Unicode ranges, run splitting and paragraph operations. Plain and tracked replacements share preparation and protection rules, with separate mutation algorithms.
-* `src/revisions.rs`, `src/comments.rs` and `src/links.rs` implement tracked edits, comments, bookmarks and hyperlinks. Timestamp validation and namespace handling are shared rather than reimplemented per feature.
-* `src/definitions.rs` and `src/tables.rs` implement styles, numbering and rectangular-table edits.
-* `src/properties.rs` implements core properties and schema-aware flat settings. `src/footnotes.rs` owns footnote creation, including default styles.
+* `src/revisions.rs` implements tracked edits, property histories and accept/reject.
 * `src/importing.rs` transfers selected subtrees with per-import dependency and ID maps. `src/compare.rs` uses Myers diff (`similar`) over Unicode word tokens for paragraph text, maps token ranges to native character positions, and uses the same revision writer as explicit edits.
-* `src/error.rs` supplies native errors; `py/` contains the thin PyO3 `cdylib` bindings and converts native errors to Python exceptions at the boundary.
+* `src/error.rs` supplies native errors; `src/lib.rs` exports the PyO3 `_core` module and converts native errors to Python exceptions at the boundary.
 
 The schema layer builds one immutable index for contextual child lookup, semantic-rule dispatch and namespace availability. Content models compile once, including versioned occurrences. The matcher tracks the child positions each particle can reach and visits each once per repeat, so its cost grows with the number of children. Validation borrows live dependency trees and uses compatibility-aware traversal for reference and uniqueness checks. Reference-value sets and duplicate tracking belong to each validation call.
 
-`python/oxml/` contains Python views, argument/result conversion and detached construction conveniences. `model.py` creates nominal classes and enums from compact native descriptors; Python does not load the full schema or implement its rules. `build.py` adds namespace lookup and parsed-element snapshots to fastcore's builder. The other modules delegate document operations to Rust. There is no parallel Python implementation or compatibility layer.
+`python/oxml/` contains Python views (`model.py`, `text.py`, `revisions.py`, `paragraphs.py`, `compare.py`, `importing.py`), the namespace-aware XML builder (`build.py`), and the cold-path Word authoring helpers (`styles.py`, `numbering.py`, `tables.py`, `links.py`, `footnotes.py`, `comments.py`, `properties.py`, `settings.py`, plus `Document.set_custom_xml` and `Part.add_image` in `document.py`). `model.py` creates nominal classes and enums from compact native descriptors; Python does not load the full schema or reimplement validation rules. `build.py` adds namespace lookup, `field(...)`, and parsed-element snapshots to fastcore's builder.
 
 XML/package handles use shared native ownership. A Python `Tree` wrapper is not the tree's identity: separately acquired wrappers can refer to the same native state. Native child/descendant iterators share traversal without allocating full result lists; mutation callers collect node IDs when needed. JSON is used only for explicit raw snapshots and coarse validation reports, not internal node-by-node work. Small subtree snapshots are used where copying or retaining previous formatting requires them; ordinary edits do not clone documents or provide transaction rollback.
 
@@ -75,24 +73,15 @@ Text replacement requires text-only content. Use structural operations for mixed
 
 Use package-specific APIs to change OPC metadata. Ordinary part APIs reject overwrites of metadata parts. Removing a part also removes its relationship file, matching content-type overrides and inbound internal relationships. All other payloads remain untouched. `Document.new()` creates a DOCX package with the normal main-document content type.
 
-Loading, typing and validating XML leave its original bytes unchanged. An unchanged save returns the original XML or package bytes, including UTF-16 encoding and ZIP layout. Changed archives retain untouched compressed payloads. CRC and declared-size checks run when reading affected parts or writing a changed archive. An unchanged save passes through the archive without inflating its entries. Signed packages support unchanged saves and reject edits.
+Loading, typing and validating XML leave its original bytes unchanged. An unchanged save returns the original XML or package bytes, including UTF-16 encoding and ZIP layout. Changed archives retain untouched compressed payloads. CRC checks run when reading affected parts, validating, or writing a changed archive. An unchanged save passes through the archive without inflating its entries.
 
 Path saves construct the output, write a temporary file beside the destination, sync it and atomically replace the destination.
 
-## Resource and archive boundaries
+## XML and archive checks
 
-| Input/operation | Explicit limits or refusals |
-| --- | --- |
-| General XML | 32 MiB input/decoded/serialized bytes; depth 256; 1 million allocated nodes including tombstones; 1 MiB attribute; 64 MiB across distinct namespace contexts |
-| OPC control XML | 8 MiB raw/serialized bytes, plus the generic XML checks |
-| ZIP | 512 MiB archive; 10,000 entries; 256 MiB per payload; 1 GiB total uncompressed |
-| Archive formats | Stored/Deflated only; no encryption, ZIP64, multidisk, prefixed executables, symlinks, overlapping entries or equivalent/unsafe part names |
+XML input is limited to XML 1.0 in UTF-8 or UTF-16; DTDs and custom entities are refused. Macro-enabled and template packages, non-UTF-8 ZIP entry names, and unsafe or case-insensitively equivalent OPC part names are refused. Malformed input and failed structural preconditions are rejected before mutation.
 
-XML input is limited to XML 1.0 in UTF-8 or UTF-16. DTDs and custom entities are refused. Macro-enabled and template packages are refused.
-
-Malformed input and failed structural preconditions are rejected before mutation. Aggregate namespace-context, serialized-byte and OPC metadata limits are checked during serialization. An accepted edit can therefore cause bytes/save to fail. The live tree remains available for correction.
-
-Ordinary setters operate on the affected nodes. Namespace changes and structural operations can inspect affected descendants. The package writer constructs output in memory. Shared-document concurrent editing is unsupported. The limits above have not been established as sufficient by fuzzing or an adversarial security audit.
+Ordinary setters operate on the affected nodes. Namespace changes and structural operations can inspect affected descendants. The package writer constructs output in memory. Shared-document concurrent editing is unsupported.
 
 ## Text/review scope
 
@@ -126,7 +115,7 @@ Author/date metadata is explicit. Dates default to UTC and supplied dates must b
 
 `doc.styles` finds styles and applies references while retaining direct formatting.
 
-`doc.properties` reads and writes core properties by local name (`title`, `creator`, `lastModifiedBy`, `created`, ...), creating the core-properties part and its package relationship on first write without overwriting an occupied filename. Python converts datetimes to strings; Rust owns property names, namespaces and date-type markup. `doc.settings` maps flat values using native schema descriptors: on/off settings read as booleans (a bare element means `True`), while numeric and other settings retain their lexical strings. Setters validate before editing existing elements in place. Complex settings are excluded from the mapping and available through the live `doc.settings.root`. `doc.add_part(name)` creates a fresh declared part of that SDK kind, where `doc.part(name, create=True)` finds or creates the single one; `doc.package.relationship_id(source, target)` is the inverse of `relationship_part`.
+`doc.properties` reads and writes core properties by local name (`title`, `creator`, `lastModifiedBy`, `created`, ...), creating the core-properties part and its package relationship on first write without overwriting an occupied filename. `doc.settings` maps flat values using native schema descriptors: on/off settings read as booleans (a bare element means `True`), while numeric and other settings retain their lexical strings. Setters validate before editing existing elements in place. Complex settings are excluded from the mapping and available through the live `doc.settings.root`. `doc.add_part(name)` creates a fresh declared part of that SDK kind, where `doc.part(name, create=True)` finds or creates the single one; `doc.package.relationship_id(source, target)` is the inverse of `relationship_part`.
 
 Field, detached hyperlink, drawing and footnote-reference factories return native-backed `Element` views. Calling a live parent with one copies its native subtree directly. Embedding one in an `E` expression takes the usual construction-time XML snapshot.
 

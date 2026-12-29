@@ -1,6 +1,6 @@
 # oxml
 
-Create and edit Word DOCX files from Python, including text, tables, comments and tracked changes. oxml is a Rust document library with thin Python bindings and types derived from Microsoft's Open XML SDK. It requires neither .NET nor Office.
+Create and edit Word DOCX files from Python, including text, tables, comments and tracked changes. oxml pairs a Rust XML/OPC/schema/text/revision core with Python authoring helpers and types derived from Microsoft's Open XML SDK. It requires neither .NET nor Office.
 
 ## Edit a document
 
@@ -86,7 +86,7 @@ These helpers edit the document's XML. They do not calculate layout, inherited f
 
 `doc.set_custom_xml(item_id, xml_bytes, schema_uri=...)` creates or replaces a custom XML datastore by GUID and returns its `Part`. It manages the property part and relationships while preserving unrelated stores. Content controls can refer to the GUID through `w:storeItemID`.
 
-`doc.properties` is a mapping over the core properties part (`title`, `creator`, `lastModifiedBy`, `created` and so on), created on first write. `doc.settings` is a native schema-aware mapping for flat settings: `updateFields` reads as a boolean, while values such as `defaultTabStop` read as strings. Use `doc.settings.root` for complex settings. `doc.add_part('HeaderPart')` creates another declared part related to the main document, and `doc.package.relationship_id(source, target)` finds the relationship id that a section or reference needs.
+`doc.properties` is a mapping over the core properties part (`title`, `creator`, `lastModifiedBy`, `created` and so on), created on first write. `doc.settings` is a schema-aware mapping for flat settings: `updateFields` reads as a boolean, while values such as `defaultTabStop` read as strings. Use `doc.settings.root` for complex settings. `doc.add_part('HeaderPart')` creates another declared part related to the main document, and `doc.package.relationship_id(source, target)` finds the relationship id that a section or reference needs.
 
 ## Compare and import documents
 
@@ -110,7 +110,7 @@ Saving an unchanged document returns the original bytes. Edited saves retain unt
 
 `doc.validate()` checks XML structure, attribute values, supported semantic rules and package relationships, including headers, footers and other reachable parts. Errors and unchecked regions are reported separately. Validation is incomplete: a report without errors does not establish that a document is valid.
 
-Current document support focuses on DOCX. XLSX editing and conversion of Strict XML namespaces to the typed vocabulary are not implemented. Signed documents can pass through unchanged but cannot be edited. Encrypted, macro-enabled and template documents, ZIP64 and multidisk archives are refused. See [DEV.md](DEV.md) for resource limits, validation gaps and development commands.
+Current document support focuses on DOCX. XLSX editing and conversion of Strict XML namespaces to the typed vocabulary are not implemented. Macro-enabled and template documents are refused, and XML is checked for well-formedness (DTDs and custom entities are refused). See [DEV.md](DEV.md) for validation gaps and development commands.
 
 ## License and acknowledgements
 

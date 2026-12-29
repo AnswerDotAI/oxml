@@ -4,25 +4,16 @@ use crate::schema;
 use pyo3::{prelude::*, types::PyBytes};
 use quick_xml::{encoding::DecodingReader, events::{BytesDecl, BytesStart, Event}, Reader, XmlVersion};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, fmt::Write, io::Read, ops::Deref, sync::{Arc, RwLock, RwLockReadGuard}};
+use std::{collections::HashMap, fmt::Write, io::Read, ops::Deref, sync::{Arc, RwLock, RwLockReadGuard}};
 
 pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_NODES: usize = 1_000_000;
-const MAX_DEPTH: usize = 256;
-const MAX_ATTRIBUTE: usize = 1024 * 1024;
-const MAX_CONTEXT: usize = 64 * 1024 * 1024;
 
 fn stale() -> Error { Error::Stale("XML node or document is no longer live".into()) }
 pub(crate) fn space(c: char) -> bool { matches!(c, ' ' | '\t' | '\n' | '\r') }
 fn normalize_eols(value: &str) -> String { value.replace("\r\n", "\n").replace('\r', "\n") }
 pub(crate) fn xml_char(c: char) -> bool { matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}') }
-pub(crate) fn check_value(value: &str) -> Result<()> {
-    if value.len() > MAX_BYTES { return Err(invalid("XML exceeds the 32 MiB limit")); }
-    if !value.chars().all(xml_char) { return Err(invalid("Illegal XML character")); }
-    Ok(())
-}
+pub(crate) fn check_value(value: &str) -> Result<()> { if !value.chars().all(xml_char) { return Err(invalid("Illegal XML character")); } Ok(()) }
 fn name_start(c: char) -> bool {
     matches!(c, 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' |
         '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}' |
@@ -40,7 +31,6 @@ pub(crate) fn check_local(value: &str) -> Result<()> { if !is_local(value) { ret
 /// Prefix bindings in scope. An element that declares none shares its parent's list.
 pub type Namespaces = Arc<Vec<(String, String)>>;
 fn base_namespaces() -> Namespaces { vec![("".into(), "".into()), ("xml".into(), XML_NS.into())].into() }
-fn context_size(namespaces: &[(String, String)]) -> usize { namespaces.iter().map(|(prefix, uri)| prefix.len() + uri.len()).sum() }
 fn binding<'a>(namespaces: &'a [(String, String)], prefix: &str) -> Option<&'a str> {
     namespaces.iter().find(|(p, _)| p == prefix).map(|(_, uri)| uri.as_str())
 }
@@ -54,7 +44,6 @@ fn merge_namespaces(own: &Namespaces, inherited: &Namespaces) -> Namespaces {
 fn check_binding(prefix: &str, uri: &str) -> Result<()> {
     if !prefix.is_empty() { check_local(prefix)?; }
     check_value(uri)?;
-    if escaped(uri, true).len() > MAX_ATTRIBUTE { return Err(invalid("XML namespace attribute exceeds the 1 MiB limit")); }
     if prefix == "xmlns" || uri == XMLNS_NS || (prefix == "xml") != (uri == XML_NS) || !prefix.is_empty() && uri.is_empty() {
         return Err(invalid("Invalid reserved or empty namespace binding"));
     }
@@ -195,7 +184,6 @@ impl Document {
     }
     pub fn set_attribute(&mut self, id: usize, uri: &str, local: &str, value: &str, prefix: Option<&str>) -> Result<()> {
         check_value(value)?;
-        if escaped(value, true).len() > MAX_ATTRIBUTE { return Err(invalid("XML attribute exceeds the 1 MiB limit")); }
         let e = self.element(id)?;
         let found = e.attributes.iter().position(|a| a.name.expanded() == (uri, local));
         let name = match found { Some(i) if prefix.is_none() => e.attributes[i].name.clone(), _ => e.edit_name(uri, local, prefix, true)? };
@@ -275,12 +263,9 @@ impl Document {
         self.inherit_namespaces(new);
         Ok(new)
     }
-    /// Copy `ids` from `source` to consecutive positions from `index`, checking the size and depth limits first.
+    /// Copy `ids` from `source` to consecutive positions from `index`.
     fn import_all(&mut self, source: &Document, ids: &[usize], parent: Option<usize>, index: usize) -> Result<Vec<usize>> {
         self.check_index(parent, index)?;
-        let depth = self.depth(parent)?;
-        let size: usize = ids.iter().map(|&id| source.subtree_size(id, depth)).sum::<Result<_>>()?;
-        if self.nodes.len() + size > MAX_NODES { return Err(invalid("XML exceeds the one-million allocated-node limit")); }
         let new = ids.iter().map(|&id| self.import(source, id, parent)).collect::<Result<Vec<_>>>()?;
         self.sequence_mut(parent)?[index..].rotate_right(new.len());
         Ok(new)
@@ -311,7 +296,6 @@ impl Document {
             if p == id { return Err(invalid("Cannot move a node into itself or its descendant")); }
             ancestor = self.node(p)?.parent;
         }
-        self.subtree_size(id, self.depth(Some(parent))?)?;
         let (old_parent, old_index) = self.position(id)?;
         self.sequence_mut(old_parent)?.remove(old_index);
         let index = index - usize::from(old_parent == Some(parent) && old_index < index);
@@ -380,7 +364,6 @@ impl Document {
         match parent { Some(id) => Ok(&mut self.node_mut(id)?.children), None => Ok(&mut self.children) }
     }
     pub(crate) fn add(&mut self, parent: Option<usize>, kind: NodeKind) -> Result<usize> {
-        if self.nodes.len() >= MAX_NODES { return Err(invalid("XML exceeds the one-million allocated-node limit")); }
         let id = self.nodes.len();
         self.nodes.push(Some(Node { id, parent, kind, children: Vec::new() }));
         self.sequence_mut(parent)?.push(id);
@@ -428,27 +411,6 @@ impl Document {
         let new = self.add(parent, node.kind.clone())?;
         for child in &node.children { self.import(source, *child, Some(new))?; }
         Ok(new)
-    }
-    pub(crate) fn depth(&self, mut parent: Option<usize>) -> Result<usize> {
-        let mut depth = 0;
-        while let Some(id) = parent {
-            let node = self.node(id)?;
-            depth += usize::from(node.element().is_some());
-            parent = node.parent;
-        }
-        Ok(depth)
-    }
-    pub(crate) fn subtree_size(&self, id: usize, base_depth: usize) -> Result<usize> {
-        let mut count = 0;
-        let mut stack = vec![(id, base_depth)];
-        while let Some((id, depth)) = stack.pop() {
-            let node = self.node(id)?;
-            let depth = depth + usize::from(node.element().is_some());
-            if depth > MAX_DEPTH { return Err(invalid("XML exceeds the depth limit of 256")); }
-            count += 1;
-            stack.extend(node.children.iter().map(|id| (*id, depth)));
-        }
-        Ok(count)
     }
     // Existing contexts win: names and opaque QName values retain their meaning after moves.
     pub(crate) fn inherit_namespaces(&mut self, id: usize) {
@@ -501,14 +463,9 @@ impl Document {
             NodeKind::Comment(s) => write!(out, "<!--{s}-->").unwrap(),
             NodeKind::Pi { target, value } => write!(out, "<?{target}{}{value}?>", if value.is_empty() { "" } else { " " }).unwrap(),
         }
-        if out.len() > MAX_BYTES { return Err(invalid("XML exceeds the 32 MiB serialized limit")); }
         Ok(())
     }
     pub(crate) fn serialize(&self) -> Result<String> {
-        let mut seen = HashSet::new();
-        let context_bytes: usize = self.nodes.iter().flatten().filter_map(Node::element).filter(|e| seen.insert(Arc::as_ptr(&e.namespaces)))
-            .map(|e| context_size(&e.namespaces)).sum();
-        if context_bytes > MAX_CONTEXT { return Err(invalid("XML exceeds the 64 MiB namespace-context limit")); }
         let mut out = String::new();
         if let Some(d) = &self.declaration {
             let standalone = d.standalone.as_ref().map_or(String::new(), |value| format!(" standalone=\"{value}\""));
@@ -558,7 +515,6 @@ fn attributes(start: &BytesStart<'_>) -> Result<Vec<(String, String)>> {
     }
     start.attributes().map(|a| {
         let a = a.map_err(invalid)?;
-        if a.value.len() > MAX_ATTRIBUTE { return Err(invalid("XML attribute exceeds the 1 MiB limit")); }
         let value = a.normalized_value(XmlVersion::Implicit1_0).map_err(invalid)?.into_owned();
         check_value(&value)?;
         Ok((a.key.as_ref().into(), value))
@@ -582,7 +538,6 @@ fn declaration(event: &BytesDecl<'_>, encoding: &str) -> Result<Declaration> {
 }
 fn check_pi(target: &str, value: &str) -> Result<()> {
     check_value(value)?;
-    if target.len() > MAX_BYTES { return Err(invalid("XML exceeds the 32 MiB limit")); }
     if !is_local(target) || target.eq_ignore_ascii_case("xml") { return Err(invalid("Invalid or reserved XML processing-instruction target")); }
     if value.contains("?>") { return Err(invalid("Processing instruction contains '?>'")); }
     Ok(())
@@ -598,7 +553,6 @@ fn parse_encoded(source: &str, encoding: &str, fragment: bool, context: Option<N
     reader.config_mut().check_comments = true;
     let mut doc = Document { nodes: Vec::new(), root: 0, children: Vec::new(), declaration: None, mutation: 0 };
     let mut stack = Vec::new();
-    let mut context_bytes = 0;
     let in_element = context.is_some();
     let context = context.unwrap_or_else(base_namespaces);
     loop {
@@ -610,11 +564,8 @@ fn parse_encoded(source: &str, encoding: &str, fragment: bool, context: Option<N
         }
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => {
-                if stack.len() >= MAX_DEPTH { return Err(invalid(format!("XML exceeds the depth limit of {MAX_DEPTH}"))); }
                 let inherited = match parent { Some(id) => &doc.element(id)?.namespaces, None => &context };
                 let element = Element::parse(start, inherited)?;
-                if !Arc::ptr_eq(inherited, &element.namespaces) { context_bytes += context_size(&element.namespaces); }
-                if context_bytes > MAX_CONTEXT { return Err(invalid("XML exceeds the 64 MiB namespace-context limit")); }
                 let id = doc.add(parent, NodeKind::Element(element))?;
                 if matches!(event, Event::Start(_)) { stack.push(id); }
             }
@@ -657,17 +608,15 @@ fn parse_encoded(source: &str, encoding: &str, fragment: bool, context: Option<N
 }
 /// The decoded text and the encoding it was in.
 fn decode(data: &[u8]) -> Result<(String, String)> {
-    if data.len() > MAX_BYTES { return Err(invalid("XML exceeds the input byte limit")); }
     let mut decoder = DecodingReader::new(data);
     let mut source = String::new();
-    decoder.by_ref().take((MAX_BYTES + 1) as u64).read_to_string(&mut source).map_err(invalid)?;
-    if source.len() > MAX_BYTES { return Err(invalid("XML exceeds the decoded byte limit")); }
+    decoder.read_to_string(&mut source).map_err(invalid)?;
     check_value(&source)?;
     Ok((source, decoder.encoding().name().into()))
 }
 pub(crate) fn parse_bytes(data: &[u8]) -> Result<Document> { let (source, encoding) = decode(data)?; parse_encoded(&source, &encoding, false, None) }
 
-struct XmlState { document: Document, cached_bytes: Option<Vec<u8>>, revision: u64, live: bool, read_only: bool }
+struct XmlState { document: Document, cached_bytes: Option<Vec<u8>>, revision: u64, live: bool }
 
 /// A handle to one XML tree, shared by standalone views and the containing package.
 #[derive(Clone)]
@@ -681,7 +630,7 @@ impl Deref for XmlRead<'_> {
 }
 impl Xml {
     fn with_bytes(document: Document, cached_bytes: Option<Vec<u8>>) -> Self {
-        Self { state: Arc::new(RwLock::new(XmlState { document, cached_bytes, revision: 0, live: true, read_only: false })) }
+        Self { state: Arc::new(RwLock::new(XmlState { document, cached_bytes, revision: 0, live: true })) }
     }
     pub fn from_document(document: Document) -> Self { Self::with_bytes(document, None) }
     pub fn read(&self) -> Result<XmlRead<'_>> {
@@ -692,7 +641,6 @@ impl Xml {
     pub fn edit<T>(&self, operation: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
         let mut state = self.state.write().map_err(|_| invalid("XML state lock was poisoned"))?;
         if !state.live { return Err(stale()); }
-        if state.read_only { return Err(invalid("Signed packages are read-only")); }
         let before = state.document.mutation;
         let result = operation(&mut state.document);
         // Includes partial edits before a failure, without dirtying rejected preconditions.
@@ -719,7 +667,6 @@ impl Xml {
     pub fn attach_document(&self, parent: usize, source: &Document, index: Option<usize>) -> Result<usize> {
         self.edit(|doc| doc.attach_document(parent, source, index))
     }
-    pub(crate) fn set_read_only(&self, value: bool) { self.state.write().unwrap().read_only = value; }
 }
 #[pymethods]
 impl Xml {
@@ -746,6 +693,10 @@ impl Xml {
     }
     pub fn attribute(&self, id: usize, uri: &str, local: &str) -> Result<Option<String>> {
         Ok(self.read()?.element(id)?.attribute(uri, local).map(str::to_owned))
+    }
+    pub fn count_attribute_value(&self, value: &str) -> Result<usize> {
+        let doc = self.read()?;
+        Ok(doc.element_ids().into_iter().filter(|&id| doc.live(id).element().unwrap().attributes.iter().any(|a| a.value == value)).count())
     }
     pub fn element_ids(&self) -> Result<Vec<usize>> { Ok(self.read()?.element_ids()) }
     pub fn children(&self, id: usize) -> Result<Vec<usize>> { Ok(self.read()?.node(id)?.children.clone()) }
