@@ -1,12 +1,14 @@
 """Live XML trees, typed schema element views, namespace registries, and validation reports.
 
 Query live nodes with `Tree.elements`, `Tree.count`, `Element.elements`, and `Element.child` using typed classes from `w` or `namespaces`. Calling a live `Element` (`body(e.p(...))`) attaches an expression or copies a live `Element` in Open XML schema order (pass `index=n` for an explicit slot). Invalid XML, stale node IDs, or bad indices raise `ValueError`.
+
+Schema enum members are strings. For example, `str(w.BorderValues.Single)` is `'single'` in both detached and live XML.
 """
 # - order: 2
 # - title: XML trees and elements
 import json, keyword
 from collections import Counter
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import cache
 from types import MappingProxyType
 from fastcore.basics import camel2snake
@@ -150,7 +152,7 @@ def _attribute_type(kind):
 @cache
 def _get_enum(full_name):
     name, members = _core.facade_enum(full_name)
-    return Enum(name, dict(members), type=str)
+    return StrEnum(name, dict(members))
 
 @cache
 def _get_type(type_id):
@@ -193,9 +195,7 @@ class Tree:
     ):
         "Validate this standalone XML tree against Open XML schema rules."
         native = {name: tree.xml for name, tree in (dependencies or {}).items()}
-        report = json.loads(_core.analyze(self.xml, target, native, relationships, complete_dependencies))
-        for issue in report['issues']: issue.update(part_uri=part_uri, target=target)
-        return Report(report)
+        return Report(json.loads(_core.analyze(self.xml, target, native, relationships, complete_dependencies, part_uri)))
 
     def bytes(self): return self.xml.bytes()
 

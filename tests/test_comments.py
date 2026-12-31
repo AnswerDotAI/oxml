@@ -58,7 +58,7 @@ def test_existing_reply_thread_uses_last_para_ids_and_discovered_parts():
         rel, = [r for r in doc.package.relationships(doc.main.uri) if doc.package.relationship_part(doc.main.uri, r['id']) == '/word/'+old]
         part = doc.package.part('/word/'+old)
         doc.package.add_part(new, part.content_type, part.read_bytes())
-        doc.package.remove_part(part.uri)
+        part.remove()
         doc.package.add_relationship(doc.main.uri, rel['type'], new)
     comments = Comments(doc)
     assert comments[0].parent.id == 1 and [c.id for c in comments[1].replies] == [0]

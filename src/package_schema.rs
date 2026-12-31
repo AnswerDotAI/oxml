@@ -87,12 +87,13 @@ struct Entry { uri: String, name: Option<&'static str>, relationships: Vec<Relat
 
 /// The declared part a relationship points to when its rules don't say: the only one with this relationship and content type.
 fn guess_part(kind: &str, content_type: &str) -> Option<&'static str> { part_index().by_types.get(&(kind, content_type)).copied().flatten() }
-fn related_parts(package: &mut PackageData) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    let mut visited = HashSet::new();
+fn related_parts(package: &mut PackageData) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut visited: HashMap<String, usize> = HashMap::new();
     let mut pending = VecDeque::from([("/".to_string(), Some("WordprocessingDocument"))]);
     while let Some((uri, name)) = pending.pop_front() {
-        if !visited.insert(uri.clone()) { continue; }
+        let slot = visited.get(&uri).copied();
+        if slot.is_some_and(|i| entries[i].name.is_some() || name.is_none()) { continue; }
         let mut entry = Entry { uri, name, relationships: Vec::new(), unreadable: None };
         let relationships = package.relationships(&entry.uri).unwrap_or_else(|error| {
             entry.unreadable = Some(error.to_string());
@@ -115,9 +116,12 @@ fn related_parts(package: &mut PackageData) -> Result<Vec<Entry>> {
             }
             entry.relationships.push(RelatedPart { relationship, uri, unresolved, name });
         }
-        entries.push(entry);
+        if let Some(i) = slot { entries[i] = entry; } else {
+            visited.insert(entry.uri.clone(), entries.len());
+            entries.push(entry);
+        }
     }
-    Ok(entries)
+    entries
 }
 
 fn story_container(name: Option<&str>) -> Option<Option<&'static str>> {
@@ -129,7 +133,7 @@ fn story_container(name: Option<&str>) -> Option<Option<&'static str>> {
 
 fn story_entries(package: &mut PackageData) -> Result<Vec<(String, Option<&'static str>, Xml)>> {
     let mut parts = Vec::new();
-    for entry in related_parts(package)? {
+    for entry in related_parts(package) {
         if entry.unreadable.is_some() { return Err(invalid(format!("Cannot read relationships from {}", entry.uri))); }
         if let Some(rel) = entry.relationships.iter().find(|r| story_container(r.name).is_some() && r.uri.is_none()) {
             return Err(invalid(format!("Cannot read story target {} from {}", rel.relationship.target, entry.uri)));
@@ -154,7 +158,6 @@ pub fn story_nodes(package: &mut PackageData) -> Result<Vec<(String, usize)>> {
 }
 
 fn dependency<'a>(entries: &'a [Entry], mut uri: &'a str, path: &str) -> Option<&'a str> {
-    if path == "." { return Some(uri); }
     if path == ".." {
         return entries.iter().find(|e| e.uri != "/" && e.relationships.iter().any(|r| r.uri.as_deref() == Some(uri))).map(|e| e.uri.as_str());
     }
@@ -244,7 +247,7 @@ impl Validation<'_> {
 
 pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
     check_target(target)?;
-    let entries = related_parts(package)?;
+    let entries = related_parts(package);
     let mut validation = Validation { target, report: Report::default(), incomplete: Vec::new(), invalid_parts: HashSet::new() };
     for entry in &entries { validation.check_relationships(package, entry); }
     let mut parts = Vec::new();

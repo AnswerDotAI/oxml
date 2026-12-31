@@ -78,6 +78,15 @@ def test_tracked_replacement_across_formatted_runs(accept):
     assert root[0].tag == W+'bookmarkStart' and root[-1].tag == W+'bookmarkEnd'
     with pytest.raises(ReferenceError): _ = deletion.text
 
+
+def test_tracked_replace_keeps_dedicated_comment_marker_out_of_deletion():
+    doc = Document.new()
+    next(doc.main.xml.elements(w.Body))(e.p(e.r(e.t('alpha beta'))))
+    comment = doc.comments.add(doc.story.find('alpha'), 'Note', 'Reviewer', date=DATE)
+    doc.revisions.replace(doc.story.find('alpha beta'), 'X', author='Drafter', date=DATE)
+    assert all(r.find(W+'delText') is not None for r in ET.fromstring(doc.main.read_bytes()).findall('.//'+W+'del/'+W+'r'))
+    assert comment.range.text == 'X' and not doc.validate()['issues']
+
 @pytest.mark.parametrize('source,start,end,text,kind,accepted', [
     ('abc', 1, 1, 'X', 'ins', 'aXbc'), ('abc', 1, 2, '', 'del', 'ac'),
     ('abc', 1, 1, '\ufffc', 'ins', 'a\ufffcbc'), ('a\ufffcc', 1, 2, '', 'del', 'ac')])
@@ -115,7 +124,7 @@ def test_bulk_preflight_and_invalid_new_metadata():
     nested = e.del_(good, id='2', author='Reviewer')
     tree = Tree(e.body(e.p(good), e.p(nested)).bytes())
     original = tree.bytes()
-    assert [r.kind for r in Revisions(Story(tree.root))] == ['ins', 'del']  # Listing never preflights acceptance.
+    assert [(r.kind, r.is_boundary) for r in Revisions(Story(tree.root))] == [('ins', False), ('del', False)]  # Listing never preflights acceptance.
     for operation in (Revisions(Story(tree.root)).accept_all, Revisions(Story(tree.root)).reject_all):
         with pytest.raises(NotImplementedError): operation()
         assert tree.bytes() == original

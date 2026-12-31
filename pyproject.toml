@@ -34,7 +34,7 @@ python-source = "python"
 module-name = "oxml._core"
 
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "schema/metadata.json" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "schema/metadata.json" }, { file = "schema/tables.rs" }]
 
 [tool.fastws]
 dev-profile = "dev"

@@ -9,7 +9,6 @@ from itertools import count
 from . import _core
 from .build import XML, _W, _canonical_rel, _check_span, _end_pos, _int_val, _unique, e
 from .model import Element, Tree, namespace_uris
-from .text import Range
 
 __all__ = ['Bookmarks', 'Bookmark', 'Hyperlinks', 'Hyperlink', 'bookmark_name']
 
@@ -24,19 +23,9 @@ def bookmark_name(text):
 def _check_name(name):
     if not name or any(c.isspace() for c in name): raise ValueError('Bookmark name requires a nonempty string without whitespace')
 
-def _editable_story(story):
-    if story.view != 'current': raise NotImplementedError('Original text view is read-only')
-
 def _check_story_span(story, span, anchor):
-    _editable_story(story)
+    story._native.check_editable()
     _check_span(story.element._tree.xml, span, story.element.node_id, anchor)
-
-def _inside(xml, root_id, node_id):
-    cur = node_id
-    while cur is not None:
-        if cur == root_id: return
-        cur = xml.parent(cur)
-    raise ValueError('Target is outside this story')
 
 def _flatten(items):
     for x in items:
@@ -48,16 +37,7 @@ def _flatten(items):
 class Bookmarks:
     "Live bookmarks anchored in one `Story`, indexed by bookmark name."
     def __init__(self, story): self.story = story
-    def _visible(self):
-        xml, view = self.story.element._tree.xml, self.story.view
-        hidden = (_W, 'del' if view == 'current' else 'ins')
-        def ok(el):
-            cur = el.node_id
-            while cur is not None:
-                if xml.qname(cur) == hidden: return False
-                cur = xml.parent(cur)
-            return True
-        return [el for el in self.story.element.elements() if el.qname == (_W, 'bookmarkStart') and ok(el)]
+    def _visible(self): return [self.story.element._tree._element(i) for i in self.story._native.visible_bookmarks()]
     def __iter__(self): return (Bookmark(self, el) for el in self._visible())
     def find(self, name):
         "Return the `Bookmark` named `name`, or `None` if absent."
@@ -101,11 +81,10 @@ class Bookmark:
         if end is None: raise ValueError('Bookmark end is missing from this story')
         return end
     @property
-    def range(self):
-        return Range._from_native(self.bookmarks.story._native.marker_range(self.element.node_id, self._end().node_id), self.bookmarks.story.part_uri)
+    def range(self): return self.bookmarks.story._marker_range(self.element, self._end())
     def remove(self):
         "Remove the bookmark markers while keeping the bookmarked content."
-        _editable_story(self.bookmarks.story)
+        self.bookmarks.story._native.check_editable()
         end = self._end()
         self.bookmarks.story._native.marker_range(self.element.node_id, end.node_id)
         end.delete()
@@ -191,7 +170,7 @@ class Hyperlink:
         return f'{base}#{frag}' if sep else base
     @target.setter
     def target(self, value):
-        _editable_story(self.hyperlinks.story)
+        self.hyperlinks.story._native.check_editable()
         if not value: raise ValueError('Hyperlink target requires a nonempty string')
         uri = self.hyperlinks._owner()
         prev = self._rel()
@@ -213,15 +192,14 @@ class Hyperlink:
         self.hyperlinks._release(uri, prev)
     def remove(self):
         "Unwrap this hyperlink element while keeping its inner content."
-        _editable_story(self.hyperlinks.story)
+        self.hyperlinks.story._native.check_editable()
         uri = self.hyperlinks._owner()
         rel = self._rel()
-        xml = self.element._tree.xml
-        _inside(xml, self.hyperlinks.story.element.node_id, self.element.node_id)
+        self.hyperlinks.story._native.contains(*self.element._ref)
         parent = self.element.parent
         if parent is None or parent.qname != (_W, 'p'): raise NotImplementedError('Only direct paragraph hyperlinks can be unwrapped')
         _core.check_context(*parent._ref)
-        idx = self.element.index
+        xml, idx = self.element._tree.xml, self.element.index
         for offset, cid in enumerate(xml.children(self.element.node_id)): xml.move_node(cid, parent.node_id, idx + offset)
         self.element.delete()
         self.hyperlinks._release(uri, rel)

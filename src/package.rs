@@ -138,7 +138,7 @@ fn records(doc: &Document) -> impl Iterator<Item = (usize, &Element)> {
     })
 }
 
-pub(crate) fn canonical_relationship_kind(kind: &str) -> Cow<'_, str> {
+fn canonical_relationship_kind(kind: &str) -> Cow<'_, str> {
     match kind.strip_prefix(STRICT_REL_PREFIX) { Some(suffix) => Cow::Owned(format!("{OFFICE_REL_PREFIX}{suffix}")), None => Cow::Borrowed(kind) }
 }
 fn is_office_document(kind: &str) -> bool { canonical_relationship_kind(kind) == OFFICE_REL }
@@ -350,6 +350,18 @@ impl PackageData {
     /// The first of the numbered names that no part has.
     pub(crate) fn unused_uri(&self, name: impl Fn(usize) -> String) -> String { (0..).map(name).find(|uri| !self.occupied(uri)).unwrap() }
 
+    fn peek_drawing_id(&mut self) -> Result<u32> {
+        if self.next_drawing_id != 0 { return Ok(self.next_drawing_id); }
+        let wp = crate::schema::namespace("wp");
+        let mut max = 0u32;
+        for xml in crate::package_schema::story_parts(self)? {
+            let doc = xml.read()?;
+            max = doc.nodes.iter().flatten().filter_map(|n| n.element().filter(|e| e.name.expanded() == (wp, "docPr"))?.attribute("", "id")?.parse().ok())
+                .fold(max, u32::max);
+        }
+        Ok(max.saturating_add(1))
+    }
+
     pub fn part_names(&self) -> Vec<String> { self.names.values().filter(|n| !n.ends_with('/') && self.changes.get(*n) != Some(&None)).cloned().collect() }
 
     pub fn content_type(&mut self, uri: &str) -> Result<String> {
@@ -380,8 +392,8 @@ impl PackageData {
 
     pub fn set_content_type(&mut self, uri: &str, content_type: &str) -> Result<()> {
         let name = self.existing(uri)?;
-        if self.content_type(&name).is_ok_and(|s| s == content_type) { return Ok(()); }
         self.ordinary(&name)?;
+        if self.content_type(&name).is_ok_and(|s| s == content_type) { return Ok(()); }
         if name == self.main && content_type != MAIN_CT { return Err(invalid("The DOCX main part content type cannot be changed")); }
         self.set_type(&name, content_type)
     }
@@ -408,10 +420,10 @@ impl PackageData {
         for rel_uri in self.part_names() {
             let Some(source) = rels_source(&rel_uri) else { continue };
             if rel_uri.eq_ignore_ascii_case(&own_rels) { continue; }
-            let inbound = self.rels(&source, |_| true)?.into_iter()
+            let inbound: Vec<_> = self.rels(&source, |_| true)?.into_iter()
                 .filter(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&name))).map(|r| r.node_id)
                 .collect();
-            removals.push((self.metadata(&rel_uri)?, inbound));
+            if !inbound.is_empty() { removals.push((self.metadata(&rel_uri)?, inbound)); }
         }
         for (xml, ids) in removals { xml.edit(|doc| ids.into_iter().try_for_each(|id| doc.remove(id)))?; }
         self.invalidate(&name);
@@ -564,10 +576,6 @@ impl Package {
     }
     pub fn remove_relationship(&self, source_uri: &str, relationship_id: &str) -> Result<()> { self.lock()?.remove_relationship(source_uri, relationship_id) }
     pub fn relationship_id(&self, source_uri: &str, target_uri: &str) -> Result<String> { self.lock()?.relationship_id(source_uri, target_uri) }
-    #[getter(_next_drawing_id)]
-    pub fn next_drawing_id(&self) -> Result<u32> { Ok(self.lock()?.next_drawing_id) }
-    #[setter(_next_drawing_id)]
-    pub fn set_next_drawing_id(&self, value: u32) -> Result<()> { self.lock()?.next_drawing_id = value; Ok(()) }
     fn bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &py.detach(|| self.to_bytes())?)) }
     #[pyo3(name = "_save")]
     pub fn save(&self, path: &str) -> Result<()> { self.lock()?.save(Path::new(path)) }
@@ -596,6 +604,17 @@ impl Part {
     pub fn xml(&self) -> Result<Xml> { self.check()?.load_xml(&self.uri) }
     fn read_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> { Ok(PyBytes::new(py, &self.check()?.data(&self.uri)?)) }
     pub fn replace(&self, data: &[u8]) -> Result<Part> { self.check()?.replace_part(&self.uri, data)?; self.package.part(&self.uri) }
-    #[getter(_package)]
-    pub fn package(&self) -> Package { self.package.clone() }
+    pub fn remove(&self) -> Result<()> { self.check()?.remove_part(&self.uri) }
+    #[pyo3(name = "_add_media")]
+    pub fn add_media(&self, ext: &str, content_type: &str, data: &[u8]) -> Result<(String, u32)> {
+        let mut state = self.check()?;
+        state.ordinary(&self.uri)?;
+        let drawing_id = state.peek_drawing_id()?;
+        let dir = state.main_part().rsplit_once('/').map_or("", |(d, _)| d);
+        let uri = state.unused_uri(|n| format!("{dir}/media/image{}.{ext}", n + 1));
+        state.add_part(&uri, content_type, data)?;
+        let rid = state.add_relationship(&self.uri, &format!("{OFFICE_REL_PREFIX}image"), &uri, "Internal", None)?;
+        state.next_drawing_id = drawing_id.saturating_add(1);
+        Ok((rid, drawing_id))
+    }
 }

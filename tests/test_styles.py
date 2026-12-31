@@ -16,7 +16,7 @@ def test_create_find_apply_styles_with_relocated_part_and_direct_overrides(tmp_p
     old = doc.part('StyleDefinitionsPart')
     rel, = [r for r in doc.package.relationships(doc.main.uri) if doc.package.relationship_part(doc.main.uri, r['id']) == old.uri]
     doc.package.add_part('/custom/styles.xml', old.content_type, old.read_bytes())
-    doc.package.remove_part(old.uri)
+    old.remove()
     doc.package.add_relationship(doc.main.uri, rel['type'], '/custom/styles.xml')
     before = parts(doc)
     styles = doc.styles

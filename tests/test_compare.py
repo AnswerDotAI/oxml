@@ -233,3 +233,14 @@ def test_break_metadata_and_foreign_xml_whitespace_are_not_silently_discarded():
         for doc, val in [(left, ' ' if 'item' in part else 'urn:a'), (right, '  ' if 'item' in part else 'urn:b')]:
             doc.package.add_part(part, 'application/xml', make(val).encode())
         with pytest.raises(NotImplementedError, match='dependencies'): compare(left, right, author='Reviewer')
+    def sec(rsid, txt): return document(e.p(e.pPr(e.sectPr(rsidR=rsid)), e.r(e.t(txt))), paragraph(('tail', '')))
+    assert [r.kind for r in checked_compare(sec('00010203', 'first'), sec('00040506', 'second')).revisions] == ['del', 'ins']
+    def internal_link(target, mode='Internal', text='doc'):
+        d = document(e.p(e.hyperlink(e.r(e.t(text)), r__id='rId9')), paragraph(('tail', '')))
+        d.package.add_part('/word/target.xml', 'application/xml', b'<x/>')
+        d.package.add_relationship(d.main.uri, 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink', target, mode, 'rId9')
+        return d
+    base = internal_link('target.xml')
+    assert not list(checked_compare(base, internal_link('/word/target.xml')).revisions)
+    with pytest.raises(NotImplementedError, match='dependencies'): compare(base, internal_link('target.xml', 'External'), author='Reviewer')
+    with pytest.raises(NotImplementedError, match='Internal hyperlink'): compare(base, internal_link('target.xml', text='doc2'), author='Reviewer')

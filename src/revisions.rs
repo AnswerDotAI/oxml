@@ -116,6 +116,14 @@ fn property_owner(doc: &Document, properties: usize) -> Result<usize> {
     context(doc, paragraph)?;
     Ok(paragraph)
 }
+pub(crate) const PPR_TAILS: &[&str] = &["rPr", "sectPr"];
+fn is_ppr_tail(doc: &Document, id: usize) -> bool { name(doc, id).is_some_and(|n| PPR_TAILS.contains(&n)) }
+pub(crate) fn base_properties(doc: &Document, existing: Option<usize>, kind: &str) -> Result<Document> {
+    let Some(id) = existing else { return Ok(Document::from_element(word_element(kind))) };
+    let keep: Vec<_> = doc.node(id)?.children.iter().copied().filter(|&c| kind != "pPr" || !is_ppr_tail(doc, c)).collect();
+    shell(doc, Some(id), &keep)
+}
+
 pub fn property_change(doc: &Document, id: usize) -> Result<(usize, usize)> {
     let kind = name(doc, id).unwrap_or("");
     let current = doc.node(id)?.parent.ok_or_else(|| unsupported("Expected a run or paragraph property change"))?;
@@ -132,15 +140,13 @@ pub fn property_change(doc: &Document, id: usize) -> Result<(usize, usize)> {
     if doc.descendants(current)?.any(|e| e != id && revision_name(doc, e).is_some()) {
         return Err(unsupported("Nested or conflicting property revision history is unsupported"));
     }
-    if kind == "pPrChange" && doc.element_children(previous)?.any(|id| matches!(name(doc, id), Some("rPr" | "sectPr"))) {
+    if kind == "pPrChange" && doc.element_children(previous)?.any(|id| is_ppr_tail(doc, id)) {
         return Err(unsupported("Paragraph history cannot replace paragraph-mark or section properties"));
     }
     Ok((current, previous))
 }
 pub(crate) fn move_ppr_tails(doc: &mut Document, from: usize, to: usize) -> Result<()> {
-    for child in doc.node(from)?.children.clone() {
-        if matches!(name(doc, child), Some("rPr" | "sectPr")) { doc.move_node(child, to, doc.node(to)?.children.len())?; }
-    }
+    for child in doc.node(from)?.children.clone() { if is_ppr_tail(doc, child) { doc.move_node(child, to, doc.node(to)?.children.len())?; } }
     Ok(())
 }
 enum Action { Property(usize, usize), Boundary(usize, usize), Inline(Vec<usize>) }
@@ -215,7 +221,7 @@ pub fn format(doc: &mut Document, scope: usize, target: usize, properties: &Docu
     let paragraph = paragraph.filter(|&id| name(doc, id) == Some("p")).ok_or_else(|| unsupported("Formatting requires an ordinary paragraph"))?;
     context(doc, paragraph)?;
     if name(properties, properties.root) != Some(expected) { return Err(invalid(format!("Expected w:{expected} properties"))); }
-    if expected == "pPr" && properties.element_children(properties.root)?.any(|id| matches!(name(properties, id), Some("rPr" | "sectPr"))) {
+    if expected == "pPr" && properties.element_children(properties.root)?.any(|id| is_ppr_tail(properties, id)) {
         return Err(invalid("Supply paragraph base properties only; paragraph-mark and section properties are retained"));
     }
     let old = unique_child(doc, target, expected)?;
@@ -223,15 +229,12 @@ pub fn format(doc: &mut Document, scope: usize, target: usize, properties: &Docu
         || old.is_some_and(|id| doc.descendants(id).unwrap().any(|id| revision_name(doc, id).is_some())) {
             return Err(unsupported("Nested or conflicting property revision history is unsupported"));
         }
-    let mut previous = match old { Some(id) => shell(doc, Some(id), &doc.node(id)?.children)?, None => Document::from_element(word_element(expected)) };
+    let previous = base_properties(doc, old, expected)?;
     // Property elements need their ordinary run/paragraph context for schema ordering.
     let mut replacement = shell(doc, Some(target), &[])?;
     let replacement_root = replacement.import(properties, properties.root, Some(replacement.root))?;
-    if expected == "pPr" {
-        for id in previous.node(previous.root)?.children.clone() { if matches!(name(&previous, id), Some("rPr" | "sectPr")) { previous.remove(id)?; } }
-        if let Some(old) = old {
-            for &id in &doc.node(old)?.children { if matches!(name(doc, id), Some("rPr" | "sectPr")) { replacement.import(doc, id, Some(replacement_root))?; } }
-        }
+    if let Some(old) = old.filter(|_| expected == "pPr") {
+        for &id in &doc.node(old)?.children { if is_ppr_tail(doc, id) { replacement.import(doc, id, Some(replacement_root))?; } }
     }
     let kind = format!("{expected}Change");
     let history = attrs.element(&kind, Some(&previous))?;
@@ -291,11 +294,10 @@ pub fn apply_replacement(
 
 #[pyfunction]
 pub fn revision_ids(py: Python<'_>, story: &Story) -> Result<Vec<usize>> { py.detach(|| collect(&*story.xml.read()?, story.element)) }
+#[pyfunction(name = "revision_text")]
+pub fn py_revision_text(xml: &Xml, id: usize) -> Result<String> { revision_text(&*xml.read()?, id) }
 #[pyfunction]
-pub fn revision_info(xml: &Xml, id: usize) -> Result<(String, bool)> {
-    let doc = xml.read()?;
-    Ok((revision_text(&doc, id)?, boundary_paragraph(&doc, id).is_some()))
-}
+pub fn revision_is_boundary(xml: &Xml, id: usize) -> Result<bool> { Ok(boundary_paragraph(&*xml.read()?, id).is_some()) }
 #[pyfunction]
 pub fn revision_properties(xml: &Xml, id: usize) -> Result<(usize, usize)> { property_change(&*xml.read()?, id) }
 #[pyfunction]

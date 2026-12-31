@@ -5,11 +5,11 @@ use pyo3::prelude::*;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 const DATA: &str = include_str!("../schema/metadata.json");
-include!(concat!(env!("OUT_DIR"), "/namespaces.rs"));
+include!("../schema/tables.rs");
 pub(crate) const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const VERSIONS: [&str; 7] = ["Office2007", "Office2010", "Office2013", "Office2016", "Office2019", "Office2021", "Microsoft365"];
 static SCHEMA: OnceLock<Value> = OnceLock::new();
@@ -23,9 +23,7 @@ pub(crate) fn namespace(prefix: &str) -> &'static str { NAMESPACES.binary_search
 pub(crate) fn expanded(q: &str) -> (&'static str, &str) { let (prefix, local) = q.split_once(':').unwrap_or(("", q)); (namespace(prefix), local) }
 fn qname(id: &str) -> &str { id.rsplit('/').next().unwrap_or("") }
 fn attribute<'a>(n: &'a Node, q: &str) -> Option<&'a str> { let (uri, local) = expanded(q); n.element()?.attribute(uri, local) }
-fn ancestors(doc: &Document, id: usize) -> impl Iterator<Item = &Node> {
-    std::iter::successors(Some(id), |id| doc.node(*id).ok()?.parent).map(|id| doc.node(id).expect("live ancestor"))
-}
+fn ancestors(doc: &Document, id: usize) -> impl Iterator<Item = &Node> { doc.ancestors(id).expect("live ancestor").map(|id| doc.live(id)) }
 fn children(doc: &Document, id: usize) -> Vec<usize> { doc.element_children(id).expect("live parent").collect() }
 fn issue(rule: &str, category: &str, node: usize, expected: impl Into<Value>, actual: impl Into<Value>, provenance: &Value) -> Value {
     json!({"rule_id":rule,"category":category,"severity":"error","node":node,"expected":expected.into(),"actual":actual.into(),
@@ -35,17 +33,22 @@ fn issue(rule: &str, category: &str, node: usize, expected: impl Into<Value>, ac
 #[derive(Default)]
 pub struct Report { pub issues: Vec<Value>, pub nodes: usize, pub semantic_checks: usize, pub skipped: Vec<Value>, pub gaps: BTreeSet<String> }
 impl Report {
+    /// Record `target` (and optional `uri`) on issues and skipped regions.
+    pub fn stamp(&mut self, uri: Option<&str>, target: &str) {
+        for issue in &mut self.issues { issue["target"] = target.into(); }
+        if let Some(uri) = uri { for value in self.issues.iter_mut().chain(&mut self.skipped) { value["part_uri"] = uri.into(); } }
+    }
     /// Add the report of the package part `uri`, naming the part in its issues and skipped regions.
     pub(crate) fn add_part(&mut self, uri: &str, target: &str, mut part: Report) {
-        for issue in &mut part.issues { issue["target"] = target.into(); }
-        for value in part.issues.iter_mut().chain(&mut part.skipped) { value["part_uri"] = uri.into(); }
+        part.stamp(Some(uri), target);
         self.issues.extend(part.issues);
         self.skipped.extend(part.skipped);
         self.gaps.extend(part.gaps);
         self.nodes += part.nodes;
         self.semantic_checks += part.semantic_checks;
     }
-    pub fn json(self, target: &str) -> Value {
+    pub fn json(mut self, target: &str) -> Value {
+        self.stamp(None, target);
         json!({"issues":self.issues,"target":target,"source":schema()["source"],"coverage":{"schema_nodes_checked":self.nodes,
             "semantic_checks":self.semantic_checks,"gaps":self.gaps,"skipped_regions":self.skipped,"complete":false}})
     }
@@ -136,7 +139,9 @@ fn schema_index() -> &'static SchemaIndex {
             index.roots.insert(*name, (choices.len() == 1).then(|| choices[0]));
         }
         for (number, source) in arr(&schema()["semantics"]).iter().enumerate() {
-            index.semantics.entry(expanded(s(&source["Context"]))).or_default().push(Rule { number, source, check: Check::compile(s(&source["Test"])) });
+            let context = expanded(s(&source["Context"]));
+            let (test, version) = (s(&source["Test"]), rank(s(&source["Version"])).unwrap_or(u8::MAX));
+            index.semantics.entry(context).or_default().push(Rule { number, version, test, source, check: Check::compile(context, test, &index.roots) });
         }
         index
     })
@@ -199,17 +204,7 @@ pub fn check_setting(name: &str, value: Option<&str>, writing: bool) -> Result<&
 
 /// Builder coercions come from enum values, not SDK type-name conventions.
 #[pyfunction]
-pub fn on_off_attributes() -> Vec<(&'static str, &'static str)> {
-    schema()["types"].as_object().unwrap().values().flat_map(|t| {
-        arr(&t["attributes"]).iter().filter_map(move |a| {
-            let kind = s(&a["Type"]).strip_prefix("EnumValue<")?.strip_suffix('>')?;
-            let e = facade_index().enums.get(kind)?;
-            let facets = arr(&e["Facets"]);
-            (facets.len() == 2 && facets.iter().any(|f| f["Value"] == "on") && facets.iter().any(|f| f["Value"] == "off"))
-                .then(|| (s(&t["qname"]), s(&a["QName"])))
-        })
-    }).collect()
-}
+pub fn on_off_attributes() -> Vec<(&'static str, &'static str)> { ON_OFF_ATTRIBUTES.to_vec() }
 
 #[pyfunction]
 #[pyo3(signature=(xml, type_id=None, root=None))]
@@ -233,46 +228,34 @@ pub fn count_elements(xml: &Xml, type_id: Option<&str>) -> Result<usize> {
 }
 
 fn qualified(uri: &str, local: &str) -> String { let prefix = prefix_of(uri); if prefix.is_empty() { local.into() } else { format!("{prefix}:{local}") } }
-/// The parent's schema type with its child slots, or `None` without a type or a content model.
-fn content_order(doc: &Document, parent: usize) -> Result<Option<(&'static str, &'static HashMap<QName, usize>)>> {
-    Ok(document_type(doc, parent)?.and_then(|id| schema_index().child_order.get(id).map(|order| (id, order))))
+type Order = (&'static str, &'static HashMap<QName, usize>);
+/// The parent's schema type with its child slots, or why its children cannot be ranked.
+fn content_order(doc: &Document, parent: usize) -> Result<std::result::Result<Order, String>> {
+    let Some(type_id) = document_type(doc, parent)? else {
+        let (node, el) = (doc.node(parent)?, doc.element(parent)?);
+        let name = el.name.lexical();
+        return Ok(Err(if let Some(up) = node.parent {
+            match document_type(doc, up)? {
+                Some(context) => format!("{name} has no unambiguous type inside {context}"),
+                None => format!("{name} has no schema type because {} has none", doc.element(up)?.name.lexical()),
+            }
+        } else if let Some(cands) = schema_index().root_candidates.get(&el.name.expanded()).filter(|c| c.len() > 1) {
+            format!("{name} has no schema type on its own: it could be {}; build it inside its parent or attach it to a live one", cands.join(" or "))
+        } else { format!("{name} is not in the SDK schema") }));
+    };
+    let Some(order) = schema_index().child_order.get(type_id) else { return Ok(Err(format!("{type_id} has no child content model"))) };
+    if order.is_empty() { return Ok(Err(format!("{type_id} has no fixed child order"))); }
+    Ok(Ok((type_id, order)))
 }
-/// `(id, rank)` per element child, or `None` when a child has no unambiguous slot in `order`.
-fn child_ranks(doc: &Document, parent: usize, order: &HashMap<QName, usize>) -> Result<Option<Vec<(usize, usize)>>> {
+/// `(id, rank)` per element child, or why a child has no unambiguous slot in `type_id`.
+fn child_ranks(doc: &Document, parent: usize, (type_id, order): Order) -> Result<std::result::Result<Vec<(usize, usize)>, String>> {
     let mut ranks = Vec::new();
     for id in children(doc, parent) {
         let name = &doc.element(id)?.name;
-        let Some(&rank) = order.get(&name.expanded()) else { return Ok(None) };
+        let Some(&rank) = order.get(&name.expanded()) else { return Ok(Err(format!("{} has no unambiguous slot in {type_id}", name.lexical()))) };
         ranks.push((id, rank));
     }
-    Ok(Some(ranks))
-}
-/// Why `parent` cannot rank its children: the element without a type, the type without a model, or the child without a slot.
-fn unranked(doc: &Document, parent: usize) -> Result<String> {
-    let node = doc.node(parent)?;
-    let element = node.element().unwrap();
-    let name = element.name.lexical();
-    let Some(type_id) = document_type(doc, parent)? else {
-        if let Some(up) = node.parent {
-            return Ok(match document_type(doc, up)? {
-                Some(context) => format!("{name} has no unambiguous type inside {context}"),
-                None => format!("{name} has no schema type because {} has none", doc.element(up)?.name.lexical()),
-            });
-        }
-        return Ok(match schema_index().root_candidates.get(&element.name.expanded()) {
-            Some(candidates) if candidates.len() > 1 => {
-                format!("{name} has no schema type on its own: it could be {}; build it inside its parent or attach it to a live one", candidates.join(" or "))
-            }
-            _ => format!("{name} is not in the SDK schema"),
-        });
-    };
-    let Some(order) = schema_index().child_order.get(type_id) else { return Ok(format!("{type_id} has no child content model")) };
-    if order.is_empty() { return Ok(format!("{type_id} has no fixed child order")); }
-    for id in children(doc, parent) {
-        let child = &doc.element(id)?.name;
-        if !order.contains_key(&child.expanded()) { return Ok(format!("{} has no unambiguous slot in {type_id}", child.lexical())); }
-    }
-    Ok(format!("{name} is in schema order"))
+    Ok(Ok(ranks))
 }
 /// Sort ranked element children into slot order, stable within a slot; other nodes keep their positions.
 fn sort_children(doc: &mut Document, parent: usize, mut ranks: Vec<(usize, usize)>) -> Result<Vec<(usize, usize)>> {
@@ -285,33 +268,31 @@ fn sort_children(doc: &mut Document, parent: usize, mut ranks: Vec<(usize, usize
     }
     Ok(ranks)
 }
-fn ranked(doc: &Document, parent: usize) -> Result<Option<Vec<(usize, usize)>>> {
-    Ok(match content_order(doc, parent)? { Some((_, order)) => child_ranks(doc, parent, order)?, None => None })
-}
 /// Sort `parent`'s children into schema order, plus every descendant's when `deep`; an unrankable `parent` is refused when `strict`, an unrankable descendant is left alone.
 pub fn reorder(doc: &mut Document, parent: usize, deep: bool, strict: bool) -> Result<()> {
     let ids: Vec<usize> = if deep { doc.descendants(parent)?.collect() } else { vec![parent] };
     for id in ids {
-        match ranked(doc, id)? {
-            Some(ranks) => { sort_children(doc, id, ranks)?; } None if strict && id == parent => return Err(Error::Invalid(unranked(doc, parent)?)), None => ()
+        let ranks = match content_order(doc, id)? { Ok(order) => child_ranks(doc, id, order)?, Err(reason) => Err(reason) };
+        match ranks {
+            Ok(ranks) => { sort_children(doc, id, ranks)?; } Err(reason) if strict && id == parent => return Err(Error::Invalid(reason)), Err(_) => ()
         }
     }
     Ok(())
 }
 pub fn insertion_position(doc: &mut Document, parent: usize, uri: &str, local: &str) -> Result<usize> {
-    let Some((type_id, order)) = content_order(doc, parent)? else { return Err(invalid(format!("{}; supply index=", unranked(doc, parent)?))) };
+    let (type_id, order) = content_order(doc, parent)?.map_err(|r| invalid(format!("{r}; supply index=")))?;
     let Some(&rank) = order.get(&(uri, local)) else {
         return Err(invalid(format!("{} has no unambiguous slot in {type_id}; supply index=", qualified(uri, local))));
     };
-    let Some(ranks) = child_ranks(doc, parent, order)? else { return Err(invalid(format!("{}; supply index=", unranked(doc, parent)?))) };
+    let ranks = child_ranks(doc, parent, (type_id, order))?.map_err(|r| invalid(format!("{r}; supply index=")))?;
     let ranks = sort_children(doc, parent, ranks)?;
     let children = &doc.node(parent)?.children;
     Ok(ranks.iter().find(|&&(_, r)| r > rank).map_or(children.len(), |(id, _)| children.iter().position(|c| c == id).unwrap()))
 }
 
 #[pyfunction]
-#[pyo3(signature=(xml, parent, deep=false, strict=true))]
-pub fn reorder_children(xml: &Xml, parent: usize, deep: bool, strict: bool) -> Result<()> { xml.edit(|doc| reorder(doc, parent, deep, strict)) }
+#[pyo3(signature=(xml, parent, deep=false))]
+pub fn reorder_children(xml: &Xml, parent: usize, deep: bool) -> Result<()> { xml.edit(|doc| reorder(doc, parent, deep, true)) }
 
 fn has_char_class_subtraction(pattern: &str) -> bool {
     let (mut depth, mut esc, mut prev) = (0usize, false, '\0');
@@ -805,28 +786,32 @@ fn path_nodes(doc: &Document, path: &[QName], target: &str) -> Vec<usize> {
 }
 /// An attribute's value, or `None` when it is absent or empty.
 fn filled(e: &Element, (uri, local): QName) -> Option<&str> { e.attribute(uri, local).filter(|v| !v.is_empty()) }
-fn path_values<'a>(doc: &'a Document, path: &[QName], attr: QName, target: &str) -> impl Iterator<Item = String> + use<'a> {
-    path_nodes(doc, path, target).into_iter().filter_map(move |id| filled(doc.element(id).unwrap(), attr).map(str::to_owned))
+fn path_values<'a>(doc: &'a Document, path: &[QName], attr: QName, target: &str) -> impl Iterator<Item = &'a str> + use<'a> {
+    path_nodes(doc, path, target).into_iter().filter_map(move |id| filled(doc.element(id).unwrap(), attr))
 }
 
-struct Rule { number: usize, source: &'static Value, check: Option<Check> }
+struct Rule { number: usize, version: u8, test: &'static str, source: &'static Value, check: Option<Check> }
 /// The forms of SDK Schematron test that we evaluate.
 enum Check {
-    /// The elements at `path` have distinct values of `attr`.
-    Unique { path: Vec<QName>, attr: QName },
+    /// Elements of the rule's context (under `parent`, if scoped) have distinct values of `attr`.
+    Unique { parent: Option<QName>, attr: QName },
     /// `attr` holds the ID of a relationship of this type.
     Relationship { attr: QName, kind: &'static str },
-    /// An element at `path` in `part` has the value of `attr` as its `key`.
+    /// An element at `path` in `part` (`.` for the current document) has the value of `attr` as its `key`.
     Reference { part: &'static str, path: Vec<QName>, key: QName, attr: QName },
 }
 impl Check {
-    fn compile(test: &'static str) -> Option<Self> {
-        let names = |path: &'static str| path.split('/').filter(|p| !p.is_empty()).map(expanded).collect();
+    fn attr(&self) -> QName { match *self { Self::Unique { attr, .. } | Self::Relationship { attr, .. } | Self::Reference { attr, .. } => attr } }
+    fn compile(context: QName, test: &'static str, roots: &HashMap<QName, Option<&'static str>>) -> Option<Self> {
         if let Some(rest) = test.strip_prefix("count(distinct-values(") {
             let (query, repeated) = rest.split_once(")) = count(")?;
             if repeated.strip_suffix(')') != Some(query) || !query.chars().all(|c| c.is_ascii_alphanumeric() || ":/_-@.".contains(c)) { return None; }
-            let (path, attr) = query.rsplit_once("/@")?;
-            return Some(Self::Unique { path: names(path), attr: expanded(attr) });
+            let (path, attr) = query.strip_prefix("//")?.rsplit_once("/@")?;
+            let parent = match path.split_once('/') {
+                None if expanded(path) == context && roots.get(&context).copied().flatten().is_some() => None,
+                Some((p, c)) if !p.is_empty() && !c.contains('/') && expanded(c) == context => Some(expanded(p)), _ => return None
+            };
+            return Some(Self::Unique { parent, attr: expanded(attr) });
         }
         if let Some(rest) = test.strip_prefix("document(rels)//r:Relationship[@Id = current()/@") {
             let (attr, kind) = rest.split_once("]/@Type = '")?;
@@ -836,21 +821,22 @@ impl Check {
         let (part, rest) = test.strip_prefix("Index-of(document('Part:")?.split_once("')//")?;
         let (path, rest) = rest.split_once("/@")?;
         let (key, attr) = rest.trim_end_matches(')').split_once(", @")?;
-        Some(Self::Reference { part, path: names(path), key: expanded(key), attr: expanded(attr) })
+        Some(Self::Reference { part, path: path.split('/').map(expanded).collect(), key: expanded(key), attr: expanded(attr) })
     }
 }
-/// The parts that cross-part rules look in, as paths from the part being checked.
+/// The external parts that cross-part rules look in, as paths from the part being checked.
 pub(crate) fn reference_parts() -> HashSet<&'static str> {
-    schema_index().semantics.values().flatten().filter_map(|rule| if let Some(Check::Reference { part, .. }) = &rule.check { Some(*part) } else { None })
-        .collect()
+    schema_index().semantics.values().flatten()
+        .filter_map(|rule| if let Some(Check::Reference { part, .. }) = &rule.check { (*part != ".").then_some(*part) } else { None }).collect()
 }
 
 /// Validates one document. Each set of values that semantic rules compare is read once.
 struct Analyzer<'a> {
-    doc: &'a Document, target: &'a str, dependencies: &'a HashMap<String, &'a Document>, relationships: Option<&'a HashMap<String, String>>,
-    complete_dependencies: bool, duplicates: HashMap<&'static str, HashSet<String>>, references: HashMap<&'static str, HashSet<String>>, report: Report
+    doc: &'a Document, root_name: (&'a str, &'a str), target: &'a str, target_rank: u8, dependencies: &'a HashMap<String, &'a Document>,
+    relationships: Option<&'a HashMap<String, String>>, complete_dependencies: bool, seen: HashMap<usize, HashMap<&'a str, bool>>,
+    references: HashMap<(&'static str, &'a [QName], QName), HashSet<&'a str>>, report: Report
 }
-impl Analyzer<'_> {
+impl<'a> Analyzer<'a> {
     fn gap(&mut self, gap: String) { self.report.gaps.insert(gap); }
     fn issue(&mut self, rule: &str, node: usize, expected: impl Into<Value>, actual: impl Into<Value>, t: &Value) {
         self.report.issues.push(issue(rule, "schema", node, expected, actual, &t["source"]));
@@ -884,7 +870,7 @@ impl Analyzer<'_> {
         if let Some(particle) = schema_index().particles.get(type_id) {
             let slots: Vec<_> = children.iter().zip(types).map(|(&c, t)| Ok((t.unwrap_or(""), doc.element(c)?.name.uri.as_str()))).collect::<Result<_>>()?;
             let parent_uri = &doc.element(id)?.name.uri;
-            let mut matcher = Matcher { children: &slots, parent_uri, target: rank(self.target).unwrap() as usize, gaps: BTreeSet::new(), furthest: 0 };
+            let mut matcher = Matcher { children: &slots, parent_uri, target: self.target_rank as usize, gaps: BTreeSet::new(), furthest: 0 };
             let accepted = matcher.ends(particle, &Positions::from([0])).contains(&children.len());
             if !accepted && matcher.gaps.is_empty() {
                 let at = matcher.furthest;
@@ -905,50 +891,53 @@ impl Analyzer<'_> {
         if t["is_text"] != true && !text.trim().is_empty() { self.issue("element-only-content", id, "no non-whitespace character data", text, t); }
         Ok(())
     }
-    /// Whether `n` satisfies `rule`, or `None` when we cannot tell.
-    fn satisfies(&mut self, rule: &Rule, n: &Node) -> Option<bool> {
-        let test = s(&rule.source["Test"]);
-        if !available(s(&rule.source["Version"]), self.target) { return Some(true); }
-        let (doc, target, e) = (self.doc, self.target, n.element()?);
-        match rule.check.as_ref()? {
-            Check::Unique { path, attr } => {
-                // Contextual element types and ancestor-scoped constraints need their own SDK interpretation.
-                let global = if path.len() == 1 { resolve(n, None).is_some() } else { doc.element(doc.root).unwrap().name.expanded() == path[0] };
-                if !global { return None; }
-                let Some(value) = filled(e, *attr) else { return Some(true) };
-                let duplicates = self.duplicates.entry(test).or_insert_with(|| {
-                    let mut seen = HashSet::new();
-                    path_values(doc, path, *attr, target).filter(|value| !seen.insert(value.clone())).collect()
-                });
-                Some(!duplicates.remove(value)) // Report once per repeated value, as the SDK does.
-            }
-            Check::Relationship { attr, kind } => {
-                let Some(value) = filled(e, *attr) else { return Some(true) };
-                let Some(relationships) = self.relationships else { self.gap("relationships".into()); return None; };
-                Some(relationships.get(value).is_some_and(|actual| actual == kind))
-            }
-            Check::Reference { part, path, key, attr } => {
-                let Some(value) = filled(e, *attr) else { return Some(true) };
-                let Some(doc) = self.dependencies.get(*part) else {
-                    if self.complete_dependencies { return Some(false); }
-                    self.gap(format!("dependency:{part}"));
-                    return None;
-                };
-                Some(self.references.entry(test).or_insert_with(|| path_values(doc, path, *key, target).collect()).contains(value))
+    fn check_reference(&mut self, part: &'static str, path: &'a [QName], key: QName, value: &str) -> Option<bool> {
+        let doc = if part == "." { self.doc }
+        else if let Some(doc) = self.dependencies.get(part) { doc } else {
+            if self.complete_dependencies { return Some(false); }
+            self.gap(format!("dependency:{part}"));
+            return None;
+        };
+        Some(self.references.entry((part, path, key)).or_insert_with(|| path_values(doc, path, key, self.target).collect()).contains(value))
+    }
+    fn check_rule(&mut self, rule: &'a Rule, e: &'a Element) -> Option<bool> {
+        let check = rule.check.as_ref()?;
+        if matches!(check, Check::Unique { parent: Some(req), .. } if self.root_name != *req) { return None; }
+        let Some(value) = filled(e, check.attr()) else { return Some(true) };
+        match check {
+            Check::Unique { .. } => match self.seen.entry(rule.number).or_default().entry(value) {
+                Entry::Vacant(slot) => { slot.insert(false); Some(true) } Entry::Occupied(mut slot) => Some(slot.insert(true))
+            },
+            Check::Relationship { kind, .. } => match self.relationships {
+                Some(rels) => Some(rels.get(value).is_some_and(|actual| actual == kind)), None => { self.gap("relationships".into()); None }
+            },
+            Check::Reference { part, path, key, .. } => self.check_reference(part, path, *key, value),
+        }
+    }
+    fn check_semantics(&mut self, id: usize, e: &'a Element, name: (&'a str, &'a str), parent: Option<(&str, &str)>) {
+        for rule in schema_index().semantics.get(&name).into_iter().flatten() {
+            if rule.version > self.target_rank || matches!(rule.check, Some(Check::Unique { parent: Some(req), .. }) if parent != Some(req)) { continue; }
+            let Some(valid) = self.check_rule(rule, e) else { self.gap(format!("semantic:sdk-schematron-{}", rule.number)); continue; };
+            self.report.semantic_checks += 1;
+            if !valid {
+                let name = format!("sdk-schematron-{}", rule.number);
+                self.report.issues.push(issue(&name, "semantic", id, rule.test, "constraint not satisfied", rule.source));
             }
         }
     }
     fn run(mut self) -> Result<Report> {
         let (doc, target) = (self.doc, self.target);
-        let mut active = vec![(doc.root, resolve(doc.node(doc.root)?, None))];
-        while let Some((id, type_id)) = active.pop() {
+        let mut active = vec![(doc.root, resolve(doc.node(doc.root)?, None), None)];
+        while let Some((id, type_id, parent)) = active.pop() {
             mc_validate(doc, id, &mut self.report.issues);
             let children = effective(doc, id, target, Some(&mut self.report));
             let types: Vec<_> = children.iter().map(|&c| resolve(doc.live(c), type_id)).collect();
+            let e = doc.element(id)?;
+            let name = e.name.expanded();
             // A type with a wildcard accepts children it doesn't name, which then have their own root types.
             let wildcard = type_id.and_then(|id| schema_index().particles.get(id)).is_some_and(Particle::has_any);
-            active.extend(children.iter().zip(&types).map(|(&c, &t)| (c, t.or_else(|| if wildcard { resolve(doc.live(c), None) } else { None }))));
-            let name = doc.element(id)?.name.expanded();
+            active.extend(
+                children.iter().zip(&types).rev().map(|(&c, &t)| (c, t.or_else(|| if wildcard { resolve(doc.live(c), None) } else { None }), Some(name))));
             let Some(type_id) = type_id else { self.gap(format!("untyped:{{{}}}{}", name.0, name.1)); continue; };
             let t = &schema()["types"][type_id];
             self.report.nodes += 1;
@@ -957,14 +946,7 @@ impl Analyzer<'_> {
             self.check_attributes(id, type_id, t)?;
             self.check_children(id, type_id, t, &children, &types)?;
             self.check_text(id, t)?;
-            for rule in schema_index().semantics.get(&name).into_iter().flatten() {
-                let Some(valid) = self.satisfies(rule, doc.node(id)?) else { self.gap(format!("semantic:sdk-schematron-{}", rule.number)); continue; };
-                self.report.semantic_checks += 1;
-                if !valid {
-                    let name = format!("sdk-schematron-{}", rule.number);
-                    self.report.issues.push(issue(&name, "semantic", id, s(&rule.source["Test"]), "constraint not satisfied", rule.source));
-                }
-            }
+            self.check_semantics(id, e, name, parent);
         }
         Ok(self.report)
     }
@@ -974,24 +956,33 @@ pub fn analyze_document(
     doc: &Document, target: &str, dependencies: &HashMap<String, &Document>, relationships: Option<&HashMap<String, String>>, complete_dependencies: bool
 ) -> Result<Report> {
     check_target(target)?;
-    Analyzer { doc, target, dependencies, relationships, complete_dependencies, duplicates: HashMap::new(), references: HashMap::new(),
-        report: Report::default() }.run()
+    let root_name = doc.element(doc.root)?.name.expanded();
+    Analyzer { doc, root_name, target, target_rank: rank(target).unwrap(), dependencies, relationships, complete_dependencies, seen: HashMap::new(),
+        references: HashMap::new(), report: Report::default() }.run()
 }
 
 pub fn analyze_tree(
     xml: &Xml, target: &str, dependencies: &HashMap<String, Xml>, relationships: Option<&HashMap<String, String>>, complete_dependencies: bool
 ) -> Result<Report> {
     let doc = xml.read()?;
-    let guards = dependencies.iter().map(|(name, xml)| Ok((name, xml.read()?))).collect::<Result<Vec<_>>>()?;
-    let deps = guards.iter().map(|(name, doc)| ((*name).clone(), &**doc)).collect();
+    let mut guards: Vec<(&Xml, _)> = Vec::new();
+    for dep in dependencies.values() { if !dep.same_state(xml) && !guards.iter().any(|(u, _)| u.same_state(dep)) { guards.push((dep, dep.read()?)); } }
+    let deps = dependencies.iter().map(|(name, dep)| {
+        let target = if dep.same_state(xml) { &*doc } else { &*guards.iter().find(|(u, _)| u.same_state(dep)).unwrap().1 };
+        (name.clone(), target)
+    }).collect();
     analyze_document(&doc, target, &deps, relationships, complete_dependencies)
 }
 
 #[pyfunction]
-#[pyo3(signature=(xml, target="Microsoft365", dependencies=None, relationships=None, complete_dependencies=false))]
+#[pyo3(signature=(xml, target="Microsoft365", dependencies=None, relationships=None, complete_dependencies=false, part_uri=""))]
 pub fn analyze(
     py: Python<'_>, xml: &Xml, target: &str, dependencies: Option<HashMap<String, PyRef<'_, Xml>>>, relationships: Option<HashMap<String, String>>,
-    complete_dependencies: bool) -> Result<String> {
+    complete_dependencies: bool, part_uri: &str) -> Result<String> {
     let deps = dependencies.unwrap_or_default().into_iter().map(|(name, xml)| (name, (*xml).clone())).collect();
-    py.detach(|| analyze_tree(xml, target, &deps, relationships.as_ref(), complete_dependencies).map(|report| report.json(target).to_string()))
+    py.detach(|| {
+        let mut report = analyze_tree(xml, target, &deps, relationships.as_ref(), complete_dependencies)?;
+        report.stamp(Some(part_uri), target);
+        Ok(report.json(target).to_string())
+    })
 }

@@ -4,7 +4,7 @@ import json
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 import pytest
-from oxml import Tree, w, namespaces, namespace_uris, _core
+from oxml import Tree, e, w, namespaces, namespace_uris, _core
 
 FIXTURES = Path(__file__).parent/'fixtures'
 metadata = json.loads((Path(__file__).parents[1]/'schema/metadata.json').read_text())
@@ -32,6 +32,7 @@ def test_whole_vocabulary_nominal_types_and_contextual_dispatch():
     styles = Tree(part('sdk/simpleSdt.docx', 'word/styles.xml'))
     border, margin = next(styles.elements(w.BottomBorder)), next(styles.elements(w.BottomMargin))
     assert border.val is w.BorderValues.Single and border.size == 6
+    assert parsed(e.bottom(val=border.val).bytes()).get(f'{{{W}}}val') == 'single'
     assert margin.width == '0' and border.type_id != margin.type_id
 
 def test_native_element_count():

@@ -9,21 +9,27 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, hash::Hash, ops::Range};
 use text::Row;
 use unicode_segmentation::UnicodeSegmentation;
 type Attributes = Vec<(String, String, String)>;
+type Links = HashMap<String, Option<String>>;
 #[derive(PartialEq, Eq)]
 enum Key { Element((String, String), Attributes, Vec<(String, String)>, Vec<Key>), Text(String), Comment(String), Pi(String, String) }
-fn attrs(doc: &Document, id: usize, bookkeeping: bool, links: Option<&HashMap<String, String>>) -> Result<Attributes> {
-    let e = doc.element(id)?;
-    // A hyperlink's relationship id stands for its target, so links compare by where they point.
-    let target = |a: &Attribute| links.filter(|_| e.name.expanded() == (W, "hyperlink") && a.name.expanded() == (R, "id")).and_then(|l| l.get(&a.value));
-    let mut result = e.attributes.iter().filter(|a| {
-        !bookkeeping || !(a.name.uri == W && a.name.local.starts_with("rsid") || a.name.uri == W14 && matches!(a.name.local.as_str(), "paraId" | "textId"))
-    }).map(|a| (a.name.uri.clone(), a.name.local.clone(), target(a).unwrap_or(&a.value).clone())).collect::<Vec<_>>();
-    result.sort();
-    Ok(result)
-}
-fn key(doc: &Document, id: usize, omit: &[&str], bookkeeping: bool, links: Option<&HashMap<String, String>>) -> Result<Key> {
-    fn build(doc: &Document, id: usize, omit: &[&str], bookkeeping: bool, preserve: bool, links: Option<&HashMap<String, String>>) -> Result<Key> {
-        let node = doc.node(id)?;
+struct Keyer<'a> { doc: &'a Document, bookkeeping: bool, links: Option<&'a Links> }
+impl<'a> Keyer<'a> {
+    fn main(doc: &'a Document, links: Option<&'a Links>) -> Self { Self { doc, bookkeeping: true, links } }
+    fn attrs(&self, id: usize) -> Result<Attributes> {
+        let e = self.doc.element(id)?;
+        // A hyperlink's relationship id stands for its target, so links compare by where they point.
+        let target = |a: &Attribute| {
+            self.links.filter(|_| e.name.expanded() == (W, "hyperlink") && a.name.expanded() == (R, "id")).and_then(|l| l.get(&a.value)?.as_deref())
+        };
+        let mut result = e.attributes.iter().filter(|a| {
+            !self.bookkeeping
+                || !(a.name.uri == W && a.name.local.starts_with("rsid") || a.name.uri == W14 && matches!(a.name.local.as_str(), "paraId" | "textId"))
+        }).map(|a| (a.name.uri.clone(), a.name.local.clone(), target(a).unwrap_or(&a.value).into())).collect::<Vec<_>>();
+        result.sort();
+        Ok(result)
+    }
+    fn build(&self, id: usize, omit: &[&str], preserve: bool) -> Result<Key> {
+        let node = self.doc.node(id)?;
         let Some(e) = node.element() else {
             return Ok(match &node.kind {
                 NodeKind::Text(s) => Key::Text(s.clone()), NodeKind::Comment(s) => Key::Comment(s.clone()),
@@ -31,16 +37,16 @@ fn key(doc: &Document, id: usize, omit: &[&str], bookkeeping: bool, links: Optio
             });
         };
         let preserve = e.attribute(XML, "space").map_or(preserve, |space| space == "preserve");
-        let has_elements = node.children.iter().any(|&id| doc.live(id).element().is_some());
+        let has_elements = node.children.iter().any(|&id| self.doc.live(id).element().is_some());
         let mut children = Vec::new();
         for &id in &node.children {
-            let child = doc.node(id)?;
+            let child = self.doc.node(id)?;
             if child.element().is_some() {
-                if text::name(doc, id).is_some_and(|name| omit.contains(&name)) { continue; }
+                if text::name(self.doc, id).is_some_and(|name| omit.contains(&name)) { continue; }
             } else if matches!(&child.kind, NodeKind::Text(s) if s.trim().is_empty()) && has_elements && !preserve && e.name.uri == W { continue; }
-            children.push(build(doc, id, &[], bookkeeping, preserve, links)?);
+            children.push(self.build(id, &[], preserve)?);
         }
-        let attrs = attrs(doc, id, bookkeeping, links)?;
+        let attrs = self.attrs(id)?;
         let used = |p: &str| {
             !p.is_empty() && attrs.iter().any(|(u, l, v)| {
                 let bare = u == MC && matches!(l.as_str(), "Ignorable" | "MustUnderstand")
@@ -52,13 +58,12 @@ fn key(doc: &Document, id: usize, omit: &[&str], bookkeeping: bool, links: Optio
         ns.sort();
         Ok(Key::Element((e.name.uri.clone(), e.name.local.clone()), attrs, ns, children))
     }
-    let preserve = std::iter::successors(doc.node(id)?.parent, |&p| doc.node(p).ok()?.parent).find_map(|p| doc.live(p).element()?.attribute(XML, "space"))
-        .is_some_and(|space| space == "preserve");
-    build(doc, id, omit, bookkeeping, preserve, links)
-}
-fn props(doc: &Document, id: usize, name: &str, omit: &[&str]) -> Result<Key> {
-    match text::child(doc, id, name) {
-        Some(id) => key(doc, id, omit, false, None), None => Ok(Key::Element((W.into(), name.into()), Vec::new(), Vec::new(), Vec::new()))
+    fn key(&self, id: usize, omit: &[&str]) -> Result<Key> {
+        let preserve = self.doc.ancestors(id)?.skip(1).find_map(|p| self.doc.live(p).element()?.attribute(XML, "space")).is_some_and(|s| s == "preserve");
+        self.build(id, omit, preserve)
+    }
+    fn props(&self, id: usize, name: &str, omit: &[&str]) -> Result<Key> {
+        text::child(self.doc, id, name).map_or_else(|| Ok(Key::Element((W.into(), name.into()), Vec::new(), Vec::new(), Vec::new())), |id| self.key(id, omit))
     }
 }
 #[derive(PartialEq, Eq)]
@@ -66,44 +71,48 @@ enum Payload { Xml(Key), Bytes(Vec<u8>) }
 type Relationships = Vec<(String, String, String, String)>;
 #[derive(PartialEq, Eq)]
 struct Dependencies { parts: BTreeMap<String, (String, Payload)>, relationships: BTreeMap<String, Relationships> }
-fn dependencies(package: &Package) -> Result<(Dependencies, HashMap<String, String>)> {
+fn collect_rels(package: &package::PackageData, uri: &str, rels: impl Iterator<Item = package::Relationship>, keep_id: bool) -> Result<Relationships> {
+    let mut out = rels.map(|r| {
+        let kind = r.canonical_kind().into_owned();
+        let target = if r.mode == "External" { r.target } else { package.relationship_target(uri, &r.target)? };
+        Ok((if keep_id { r.id } else { String::new() }, kind, target, r.mode))
+    }).collect::<Result<Relationships>>()?;
+    out.sort();
+    Ok(out)
+}
+fn dependencies(package: &Package) -> Result<(Dependencies, Links)> {
     let mut package = package.lock()?;
     let main = package.main_part().to_string();
-    let mut result = Dependencies { parts: BTreeMap::new(), relationships: BTreeMap::new() };
-    let mut links = HashMap::new();
-    let mut names = vec!["/".to_owned()];
-    names.extend(package.part_names().into_iter().filter(|name| !package::is_metadata(name)));
-    for uri in names {
-        if uri != "/" {
-            let content_type = package.content_type(&uri)?;
-            if matches!(
-                content_type.as_str(),
-                "application/vnd.openxmlformats-package.core-properties+xml" | "application/vnd.openxmlformats-officedocument.extended-properties+xml"
-            ) { continue; }
-            if uri != main {
-                let payload = if content_type.ends_with("xml") {
-                    let tree = package.load_xml(&uri)?;
-                    let doc = tree.read()?;
-                    Payload::Xml(key(&doc, doc.root, if text::name(&doc, doc.root) == Some("settings") { &["rsids"] } else { &[] }, false, None)?)
-                } else { Payload::Bytes(package.data(&uri)?) };
-                result.parts.insert(uri.clone(), (content_type, payload));
-            }
-        }
-        let mut relationships = Vec::new();
-        for rel in package.relationships(&uri)? {
-            let kind = package::canonical_relationship_kind(&rel.kind);
-            if uri == main && kind == text::HYPERLINK { links.insert(rel.id, rel.target); continue; }
-            if uri == "/" && matches!(
-                kind.as_ref(), "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
-                    | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"
-            ) { continue; }
-            let target = if rel.mode == "External" { rel.target } else { package.relationship_target(&uri, &rel.target)? };
-            relationships.push((if uri == "/" { String::new() } else { rel.id }, kind.into_owned(), target, rel.mode));
-        }
-        relationships.sort();
-        result.relationships.insert(uri, relationships);
+    let (mut parts, mut relationships, mut links) = (BTreeMap::new(), BTreeMap::new(), Links::new());
+    let root = package.relationships("/")?.into_iter().filter(|r| {
+        !matches!(
+            r.canonical_kind().as_ref(), "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+                | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"
+        )
+    });
+    relationships.insert("/".into(), collect_rels(&package, "/", root, false)?);
+    let main_rels = package.relationships(&main)?.into_iter().filter(|r| {
+        if r.canonical_kind() != text::HYPERLINK { return true; }
+        links.insert(r.id.clone(), (r.mode == "External").then(|| r.target.clone()));
+        r.mode != "External"
+    });
+    relationships.insert(main.clone(), collect_rels(&package, &main, main_rels, true)?);
+    for uri in package.part_names().into_iter().filter(|n| !package::is_metadata(n) && *n != main) {
+        let ct = package.content_type(&uri)?;
+        if matches!(
+            ct.as_str(), "application/vnd.openxmlformats-package.core-properties+xml" | "application/vnd.openxmlformats-officedocument.extended-properties+xml"
+        ) { continue; }
+        let payload = if ct.ends_with("xml") {
+            let tree = package.load_xml(&uri)?;
+            let doc = tree.read()?;
+            let omit: &[&str] = if text::name(&doc, doc.root) == Some("settings") { &["rsids"] } else { &[] };
+            Payload::Xml(Keyer { doc: &doc, bookkeeping: false, links: None }.key(doc.root, omit)?)
+        } else { Payload::Bytes(package.data(&uri)?) };
+        parts.insert(uri.clone(), (ct, payload));
+        let rels = package.relationships(&uri)?;
+        relationships.insert(uri.clone(), collect_rels(&package, &uri, rels.into_iter(), true)?);
     }
-    Ok((result, links))
+    Ok((Dependencies { parts, relationships }, links))
 }
 struct Opcode { equal: bool, old: Range<usize>, new: Range<usize> }
 fn myers_diff<T: Eq + Hash>(old: &[T], new: &[T]) -> Vec<Opcode> {
@@ -122,11 +131,6 @@ fn opcodes(before: &str, after: &str) -> Vec<Opcode> {
         result
     }).collect()
 }
-fn properties_document(doc: &Document, parent: usize, name: &str, omit: &[&str]) -> Result<Document> {
-    let Some(id) = text::child(doc, parent, name) else { return Ok(Document::from_element(text::word_element(name))); };
-    let children = doc.node(id)?.children.iter().copied().filter(|&id| !text::name(doc, id).is_some_and(|name| omit.contains(&name))).collect::<Vec<_>>();
-    text::shell(doc, Some(id), &children)
-}
 /// Set a new paragraph's base properties outright, keeping its mark and section properties.
 fn replace_properties(doc: &mut Document, paragraph: usize, properties: &Document) -> Result<()> {
     let old = text::unique_child(doc, paragraph, "pPr")?;
@@ -141,9 +145,9 @@ fn replace_properties(doc: &mut Document, paragraph: usize, properties: &Documen
 /// Aligned paragraph runs of both documents, with the story position where the old run starts and whether another paragraph follows.
 struct Region { old: Vec<usize>, new: Vec<usize>, position: usize, trailing: bool }
 /// The revised document, and each side's hyperlink targets by relationship id.
-struct Cx<'a> { revised: &'a Document, links: [HashMap<String, String>; 2] }
+struct Cx<'a> { revised: &'a Document, links: [Links; 2] }
 /// Rewrite every hyperlink under `root` as a HYPERLINK field, so links compare and track like fields.
-fn expand_links(doc: &mut Document, root: usize, links: &HashMap<String, String>) -> Result<()> {
+fn expand_links(doc: &mut Document, root: usize, links: &Links) -> Result<()> {
     let hyperlinks: Vec<_> = doc.descendants(root)?.filter(|&id| text::name(doc, id) == Some("hyperlink")).collect();
     for id in hyperlinks {
         let (parent, index) = doc.position(id)?;
@@ -152,7 +156,10 @@ fn expand_links(doc: &mut Document, root: usize, links: &HashMap<String, String>
         if e.attributes.iter().any(|a| a.name.uri == W && matches!(a.name.local.as_str(), "tgtFrame" | "docLocation")) {
             return Err(unsupported("Hyperlinks with target frames or document locations are unsupported"));
         }
-        let url = e.attribute(R, "id").map(|rid| links.get(rid).ok_or_else(|| Error::Invalid("Hyperlink relationship is missing".into()))).transpose()?;
+        let url = e.attribute(R, "id").map(|rid| match links.get(rid) {
+            Some(Some(url)) => Ok(url), Some(None) => Err(unsupported("Internal hyperlink package targets are unsupported")),
+            None => Err(Error::Invalid("Hyperlink relationship is missing".into()))
+        }).transpose()?;
         let target = match (url, e.attribute(W, "anchor")) {
             (Some(u), Some(a)) => format!("\"{u}\" \\l \"{a}\""), (Some(u), None) => format!("\"{u}\""), (None, Some(a)) => format!("\\l \"{a}\""),
             (None, None) => return Err(Error::Invalid("Hyperlink has no target".into()))
@@ -263,19 +270,19 @@ fn groups(doc: &Document, scope: usize, start: usize, end: usize, trailing: bool
 fn paragraph_properties(doc: &mut Document, scope: usize, last: usize, revised: &Document, metadata: &mut Metadata) -> Result<()> {
     let right = revised.root;
     let inserted = text::marks(doc, last).iter().any(|&mark| text::name(doc, mark) == Some("ins"));
+    let (left, right_keyer) = (Keyer::main(doc, None), Keyer::main(revised, None));
     if !inserted {
-        if attrs(doc, last, true, None)? != attrs(revised, right, true, None)? { return Err(unsupported("Changed paragraph attributes are unsupported")); }
-        for name in ["rPr", "sectPr"] {
+        if left.attrs(last)? != right_keyer.attrs(right)? { return Err(unsupported("Changed paragraph attributes are unsupported")); }
+        for name in revisions::PPR_TAILS {
             let old = text::child(doc, last, "pPr").and_then(|id| text::child(doc, id, name));
             let new = text::child(revised, right, "pPr").and_then(|id| text::child(revised, id, name));
-            if old.map(|id| key(doc, id, &[], false, None)).transpose()? != new.map(|id| key(revised, id, &[], false, None)).transpose()? {
+            if old.map(|id| left.key(id, &[])).transpose()? != new.map(|id| right_keyer.key(id, &[])).transpose()? {
                 return Err(unsupported("Paragraph-mark and section property differences are unsupported"));
             }
         }
     }
-    let omit = ["rPr", "sectPr"];
-    if props(doc, last, "pPr", &omit)? != props(revised, right, "pPr", &omit)? {
-        let properties = properties_document(revised, right, "pPr", &omit)?;
+    if left.props(last, "pPr", revisions::PPR_TAILS)? != right_keyer.props(right, "pPr", revisions::PPR_TAILS)? {
+        let properties = revisions::base_properties(revised, text::child(revised, right, "pPr"), "pPr")?;
         if inserted { replace_properties(doc, last, &properties)?; } else { revisions::format(doc, scope, last, &properties, metadata)?; }
     }
     Ok(())
@@ -314,11 +321,11 @@ fn run_formatting(doc: &Document, group: &[(usize, usize)], revised: &Document) 
             for &(start, end, new) in &new_runs {
                 let (low, high) = ((span.start + offset).max(start), (span.end + offset).min(end));
                 if low >= high { continue; }
-                if attrs(doc, run, true, None)? != attrs(revised, new, true, None)? {
+                if Keyer::main(doc, None).attrs(run)? != Keyer::main(revised, None).attrs(new)? {
                     return Err(unsupported("Changed attributes on retained runs are unsupported"));
                 }
-                if props(doc, run, "rPr", &[])? != props(revised, new, "rPr", &[])? {
-                    result.push((paragraph, low - offset, high - offset, properties_document(revised, new, "rPr", &[])?));
+                if Keyer::main(doc, None).props(run, "rPr", &[])? != Keyer::main(revised, None).props(new, "rPr", &[])? {
+                    result.push((paragraph, low - offset, high - offset, revisions::base_properties(revised, text::child(revised, new, "rPr"), "rPr")?));
                 }
             }
         }
@@ -343,7 +350,7 @@ fn pair_properties(doc: &mut Document, scope: usize, region: &Region, scratches:
 }
 /// Keep both bookmark locations under distinct IDs. Original markers become deletions, so resolving the revisions selects the right location without losing the information needed for rejection.
 fn settle_bookmarks(doc: &mut Document, scope: usize, metadata: &mut Metadata) -> Result<()> {
-    let inserted = |id| std::iter::successors(Some(id), |&id| doc.node(id).ok()?.parent).any(|id| text::name(doc, id) == Some("ins"));
+    let inserted = |id| doc.ancestors(id).is_ok_and(|mut a| a.any(|id| text::name(doc, id) == Some("ins")));
     let (inside, outside): (Vec<_>, Vec<_>) = doc.descendants(scope)?.filter(|&id| bookmark_marker(doc, id)).partition(|&id| inserted(id));
     let mut moved = HashSet::new();
     for pair in bookmark_pairs(doc, &inside) {
@@ -373,7 +380,7 @@ fn table_parts(source: &Document, id: usize, content: &str, properties: &[&str])
     for child in source.element_children(id)? {
         match text::name(source, child) {
             Some(local) if local == content => children.push(child),
-            Some(local) if properties.contains(&local) => keys.push(key(source, child, &[], true, None)?),
+            Some(local) if properties.contains(&local) => keys.push(Keyer::main(source, None).key(child, &[])?),
             _ => return Err(unsupported("Tables with content other than rows and cells are unsupported")),
         }
     }
@@ -389,7 +396,7 @@ fn plan_table(doc: &Document, rows: &HashMap<usize, &Row>, old: usize, cx: &Cx, 
         let (new_keys, new_cells) = table_parts(cx.revised, right, "tc", &["trPr"])?;
         if old_keys != new_keys || old_cells.len() != new_cells.len() { return Err(unsupported("Changed table row structure is unsupported")); }
         for (&left, &right) in old_cells.iter().zip(&new_cells) {
-            if props(doc, left, "tcPr", &[])? != props(cx.revised, right, "tcPr", &[])? {
+            if Keyer::main(doc, None).props(left, "tcPr", &[])? != Keyer::main(cx.revised, None).props(right, "tcPr", &[])? {
                 return Err(unsupported("Changed table cell properties are unsupported"));
             }
             plan(doc, rows, left, cx, right, regions)?;
@@ -417,7 +424,7 @@ fn plan_paragraphs(doc: &Document, rows: &HashMap<usize, &Row>, old: &[usize], c
     for op in ops {
         if op.equal {
             for (oi, ni) in op.old.zip(op.new) {
-                if key(doc, old[oi], &[], true, Some(&cx.links[0]))? != key(revised, new[ni], &[], true, Some(&cx.links[1]))? {
+                if Keyer::main(doc, Some(&cx.links[0])).key(old[oi], &[])? != Keyer::main(revised, Some(&cx.links[1])).key(new[ni], &[])? {
                     regions.push(Region { old: vec![old[oi]], new: vec![new[ni]], position: rows[&old[oi]].position, trailing: oi + 1 < old.len() });
                 }
             }
@@ -442,7 +449,7 @@ fn plan(doc: &Document, rows: &HashMap<usize, &Row>, old_parent: usize, cx: &Cx,
     let (mut old_groups, mut new_groups) = (old.split(|&id| is_barrier(doc, id)), new.split(|&id| is_barrier(revised, id)));
     for (&left, &right) in old_barriers.iter().zip(&new_barriers) {
         plan_paragraphs(doc, rows, old_groups.next().unwrap(), cx, new_groups.next().unwrap(), regions)?;
-        if key(doc, left, &[], true, Some(&cx.links[0]))? != key(revised, right, &[], true, Some(&cx.links[1]))? {
+        if Keyer::main(doc, Some(&cx.links[0])).key(left, &[])? != Keyer::main(revised, Some(&cx.links[1])).key(right, &[])? {
             if text::name(doc, left) != Some("tbl") || text::name(revised, right) != Some("tbl") {
                 return Err(unsupported("Changed opaque body content or section properties are unsupported"));
             }
@@ -462,11 +469,12 @@ fn comparable_body(doc: &Document) -> Result<usize> {
 
 fn check_comparable(original: &Document, revised: &Document) -> Result<()> {
     let (old_body, new_body) = (comparable_body(original)?, comparable_body(revised)?);
+    let (left, right) = (Keyer::main(original, None), Keyer::main(revised, None));
     if text::name(original, original.root) != Some("document") || text::name(revised, revised.root) != Some("document")
-        || attrs(original, original.root, true, None)? != attrs(revised, revised.root, true, None)? {
+        || left.attrs(original.root)? != right.attrs(revised.root)? {
             return Err(unsupported("Changed document-root attributes or non-Transitional vocabulary are unsupported"));
         }
-    if attrs(original, old_body, true, None)? != attrs(revised, new_body, true, None)? { return Err(unsupported("Changed body attributes are unsupported")); }
+    if left.attrs(old_body)? != right.attrs(new_body)? { return Err(unsupported("Changed body attributes are unsupported")); }
     Ok(())
 }
 

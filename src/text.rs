@@ -21,11 +21,8 @@ pub(crate) fn children<'a>(doc: &'a Document, parent: usize, local: &'a str) -> 
     Ok(doc.element_children(parent)?.filter(move |&id| name(doc, id) == Some(local)))
 }
 pub fn unique_child(doc: &Document, parent: usize, local: &str) -> Result<Option<usize>> { doc.unique_child(parent, W, local) }
-pub fn inside(doc: &Document, root: usize, mut id: usize) -> Result<()> {
-    loop {
-        if id == root { return Ok(()); }
-        id = doc.node(id)?.parent.ok_or_else(|| invalid("Target is outside this story"))?;
-    }
+pub fn inside(doc: &Document, root: usize, id: usize) -> Result<()> {
+    if doc.ancestors(id)?.any(|n| n == root) { Ok(()) } else { Err(invalid("Target is outside this story")) }
 }
 pub fn revision_name(doc: &Document, id: usize) -> Option<&str> {
     let e = doc.node(id).ok()?.element()?;
@@ -54,8 +51,7 @@ pub fn boundary_paragraph(doc: &Document, id: usize) -> Option<usize> {
     (name(doc, run) == Some("rPr") && name(doc, properties) == Some("pPr") && name(doc, paragraph) == Some("p")).then_some(paragraph)
 }
 pub fn context(doc: &Document, id: usize) -> Result<()> {
-    let mut ancestor = Some(id);
-    while let Some(id) = ancestor {
+    for id in doc.ancestors(id)? {
         let local = name(doc, id).unwrap_or("");
         if !container(local) && !matches!(local, "p" | "footnotes" | "endnotes" | "comments") {
             return Err(unsupported("Editing inside fields, content controls or other opaque containers is unsupported"));
@@ -69,7 +65,6 @@ pub fn context(doc: &Document, id: usize) -> Result<()> {
                 }
             }
         }
-        ancestor = doc.node(id)?.parent;
     }
     Ok(())
 }
@@ -436,9 +431,9 @@ pub fn preflight(doc: &Document, paragraph_id: usize, projected: &Projection, st
     Ok(Selection { paragraph: paragraph_id, start, end, template, anchor, cut })
 }
 #[derive(Debug)]
-pub struct Isolated { pub paragraph: usize, pub runs: Vec<usize>, pub index: usize, pub stop: usize, pub template: Option<usize> }
+pub struct Isolated { pub paragraph: usize, pub runs: Vec<usize>, pub index: usize, pub stop: usize }
 pub fn isolate(doc: &mut Document, selection: Selection, extract_references: bool) -> Result<Isolated> {
-    let Selection { paragraph: p, start, end, template, anchor, cut } = selection;
+    let Selection { paragraph: p, start, end, anchor, cut, .. } = selection;
     // Word rewrites a simple field in the complex form when editing it: a boundary inside one, or a replacement containing one, converts it first.
     let inside = |f: &Field, offset| f.start < offset && offset < f.end;
     let simple = paragraph(doc, p, View::Current)?.fields.into_iter()
@@ -446,16 +441,22 @@ pub fn isolate(doc: &mut Document, selection: Selection, extract_references: boo
         .map(|f| f.element).collect::<Vec<_>>();
     for field in simple { expand_field(doc, field)?; }
     let index = boundary(doc, p, start, cut)?;
-    let stop = boundary(doc, p, end, cut)?;
+    let stop = if start == end { index } else { boundary(doc, p, end, cut)? };
     // Runs overlapping the range, plus the zero-width field markers cut into it by a whole-field boundary.
     let projected = paragraph(doc, p, View::Current)?;
-    let runs = projected.spans.iter().enumerate().filter_map(|(i, s)| {
+    let mut runs = projected.spans.iter().enumerate().filter_map(|(i, s)| {
         s.element.filter(|&id| {
             name(doc, id) == Some("r") && (s.start < end && s.end > start || (index..stop).contains(&i) && doc.node(id).ok()
                             .is_some_and(|n| n.children.iter().any(|&c| matches!(name(doc, c), Some("fldChar" | "instrText" | "delInstrText")))))
         })
     }).collect::<Vec<_>>();
     if extract_references {
+        runs.retain(|&r| {
+            let kids = &doc.live(r).children;
+            !(kids.iter().any(|&c| name(doc, c) == Some("commentReference")) && kids.iter().all(|&c| {
+                matches!(name(doc, c), Some("rPr" | "commentReference")) || matches!(&doc.live(c).kind, NodeKind::Text(s) if s.trim().is_empty())
+            }))
+        });
         for &run in &runs {
             let references = doc.node(run)?.children.iter().copied().filter(|&id| name(doc, id) == Some("commentReference")).collect::<Vec<_>>();
             if references.is_empty() { continue; }
@@ -465,7 +466,7 @@ pub fn isolate(doc: &mut Document, selection: Selection, extract_references: boo
             for id in references { doc.move_node(id, marker_run, doc.node(marker_run)?.children.len())?; }
         }
     }
-    Ok(Isolated { paragraph: p, runs, index, stop, template })
+    Ok(Isolated { paragraph: p, runs, index, stop })
 }
 pub fn check_paragraph(doc: &Document, id: usize, boundaries: bool, history: bool) -> Result<()> {
     if name(doc, id) != Some("p") || doc.node(id)?.parent.is_none() { return Err(invalid("Expected a paragraph in a Word container")); }
@@ -627,6 +628,20 @@ impl Story {
         if !name(&doc, marker_id).is_some_and(marker) { return Err(invalid("Expected a zero-width Word marker in this story")); }
         paragraphs_seeking(&doc, self.element, self.view, &[marker_id])?.1[0].ok_or_else(|| invalid("Marker is outside the projected story"))
     }
+    pub fn check_editable(&self) -> Result<()> { if self.view != View::Current { return Err(unsupported("Original text view is read-only")); } Ok(()) }
+    pub fn contains(&self, xml: &Xml, id: usize) -> Result<()> {
+        if !self.xml.same_state(xml) { return Err(invalid("Target is outside this story")); }
+        let doc = self.xml.read()?;
+        doc.node(self.element)?;
+        inside(&doc, self.element, id)
+    }
+    pub fn visible_bookmarks(&self) -> Result<Vec<usize>> {
+        let doc = self.xml.read()?;
+        let ids = doc.descendants(self.element)?.filter(|&id| {
+            name(&doc, id) == Some("bookmarkStart") && doc.ancestors(id).unwrap().all(|a| name(&doc, a).is_none_or(|local| self.view.includes(local)))
+        }).collect();
+        Ok(ids)
+    }
 }
 #[pyclass(name = "NativeRange", module = "oxml._core", from_py_object)]
 #[derive(Clone)]
@@ -638,11 +653,7 @@ impl Range {
         if self.revision != doc.revision() { return Err(Error::Stale("Text range is stale; find or select it again".into())); }
         Ok(())
     }
-    pub fn editable(&self) -> Result<()> {
-        self.check()?;
-        if self.story.view != View::Current { return Err(unsupported("Original text view is read-only")); }
-        Ok(())
-    }
+    pub fn editable(&self) -> Result<()> { self.check()?; self.story.check_editable() }
     pub fn selection(&self, doc: &Document, anchor: bool) -> Result<Selection> {
         for row in paragraphs(doc, self.story.element, self.story.view)? {
             if row.position <= self.start && self.end <= row.position + row.projection.len {

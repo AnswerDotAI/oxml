@@ -43,10 +43,8 @@ fn fresh(value: &str, used: &mut HashSet<String>, limit: usize) -> String {
 fn detach(source: &Document, id: usize) -> Result<Document> {
     let mut copy = source.subtree(id)?;
     let mut namespaces = BTreeSet::new();
-    let mut ancestor = source.node(id)?.parent;
-    while let Some(id) = ancestor {
-        let node = source.node(id)?;
-        if let Some(e) = node.element() {
+    for anc in source.ancestors(id)?.skip(1) {
+        if let Some(e) = source.live(anc).element() {
             for attr in e.attributes.iter().filter(|a| a.name.uri == MC) {
                 if attr.name.local != "Ignorable" { return Err(unsupported("Inherited MC directives other than Ignorable are unsupported")); }
                 for prefix in attr.value.split_whitespace() {
@@ -54,7 +52,6 @@ fn detach(source: &Document, id: usize) -> Result<Document> {
                 }
             }
         }
-        ancestor = node.parent;
     }
     if namespaces.is_empty() { return Ok(copy); }
     let mut prefixes = copy.attribute(copy.root, MC, "Ignorable").unwrap_or("").split_whitespace().map(str::to_string).collect::<Vec<_>>();
@@ -348,11 +345,7 @@ pub fn import_blocks(
         let doc = xml.read()?;
         if !matches!(text::name(&doc, *id), Some("p" | "tbl")) { return Err(invalid("Import accepts paragraph/table blocks")); }
         text::context(&doc, *id)?;
-        let mut ancestor = doc.node(*id)?.parent;
-        while let Some(anc) = ancestor {
-            if selected.contains(&(uri.as_str(), anc)) { return Err(invalid("Import selection contains nested blocks")); }
-            ancestor = doc.node(anc)?.parent;
-        }
+        if doc.ancestors(*id)?.skip(1).any(|anc| selected.contains(&(uri.as_str(), anc))) { return Err(invalid("Import selection contains nested blocks")); }
         detached.push((detach(&doc, *id)?, uri.as_str()));
     }
     let position = {

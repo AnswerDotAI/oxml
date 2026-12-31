@@ -57,11 +57,11 @@ class Revision:
     @property
     def date(self): return self.element.attribute(_W, 'date')
     @property
-    def text(self): return _core.revision_info(*self.element._ref)[0]
+    def text(self): return _core.revision_text(*self.element._ref)
     @property
     def is_boundary(self):
         r"True when this revision records a tracked paragraph-break insertion or deletion (`text == '\n'`)."
-        return _core.revision_info(*self.element._ref)[1]
+        return _core.revision_is_boundary(*self.element._ref)
     @property
     def previous(self):
         "Previous `w:rPr` or `w:pPr` element recorded on a property-change revision."

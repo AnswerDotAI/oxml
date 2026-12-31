@@ -59,15 +59,6 @@ def test_insert_replace_delete_and_monotonic_node_ids():
     xml.delete(replacement)
     assert node(xml, b)['qname'] == ['u', 'b']
     with pytest.raises(ReferenceError): xml.node(replacement)
-    old_ids = elements(xml)
-    xml.replace(b'\xef\xbb\xbf<replacement/>')
-    assert xml.bytes() == b'\xef\xbb\xbf<replacement/>' and xml.root > max(old_ids)
-    for id in old_ids:
-        with pytest.raises(ReferenceError): xml.node(id)
-    current = xml.root
-    xml.invalidate()
-    for read in (xml.bytes, lambda: xml.node(current), xml.element_ids, lambda: xml.root):
-        with pytest.raises(ReferenceError): read()
 
 
 def test_move_copy_preserve_opaque_namespace_context_and_unqualified_names():
@@ -128,7 +119,7 @@ def test_refused_edits_are_atomic():
              lambda: xml.set_text(a, 'lost'), lambda: xml.delete(root), lambda: xml.move_node(a, c, 0),
              lambda: xml.declare_namespace(root, '', 'changed'), lambda: xml.insert_xml(a, 0, b'<broken>'),
              lambda: xml.replace_node(c, b'<p:unbound/>'), lambda: xml.replace_node(root, b'<a/><b/>'),
-             lambda: xml.replace_node(root, b'<r/><![CDATA[   ]]>'), lambda: xml.replace_node(root, b'<r/>&#x20;'), lambda: xml.replace(b'<broken>')]
+             lambda: xml.replace_node(root, b'<r/><![CDATA[   ]]>'), lambda: xml.replace_node(root, b'<r/>&#x20;')]
     for edit in edits:
         with pytest.raises(ValueError): edit()
         assert xml.bytes() == original and xml.revision == 0 and elements(xml) == [root, a, c, b]
