@@ -21,6 +21,7 @@ def imported():
 def test_full_import_matches_generated_descriptor(imported):
     _, descriptor = imported
     assert descriptor == json.loads((ROOT / 'schema/metadata.json').read_text())
+    assert API['render_tables'](descriptor) == (ROOT / 'schema/tables.rs').read_text()
 
 
 def test_inheritance_context_and_modern_shared_types(imported):

@@ -13,8 +13,8 @@ def test_symex_holdout_typing_preservation_and_binary_length():
     cls = namespaces['w16se'].SymEx
     assert cls.type_id == 'w16se:CT_SymEx/w16se:symEx' and not list(original.elements(cls))
     assert next(original.elements(w.Run)).children[0].type_id is None
-    report = original.validate()
-    assert any(r['reason'] == 'ignorable-unknown' for r in report['coverage']['skipped_regions'])
+    report = original.validate(part_uri='/word/document.xml')
+    assert any(r['reason'] == 'ignorable-unknown' and r['part_uri'] == '/word/document.xml' for r in report['coverage']['skipped_regions'])
     assert not report['coverage']['complete'] and original.bytes() == source
     # Metadata-shaped derivative, not a load-time repair: no SDK parent actually declares this type as a child.
     declared = source.replace(b'<w16se:sym ', b'<w16se:symEx ').replace(b'w:font="Webdings"', b'w16se:font="Webdings"')

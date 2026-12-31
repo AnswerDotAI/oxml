@@ -103,10 +103,11 @@ def test_part_replacement_and_removal_invalidate_old_xml_handles():
     with pytest.raises(ReferenceError): old_part.read_bytes()
     part = doc.package.add_part('/custom/item.xml', 'application/xml', b'<r/>')
     opaque = part.xml.root
-    doc.package.remove_part(part.uri)
+    part.remove()
     with pytest.raises(ReferenceError): _ = opaque.raw
     new = doc.package.add_part(part.uri, 'application/xml', b'<replacement/>')
     with pytest.raises(ReferenceError): _ = part.xml
+    with pytest.raises(ReferenceError): part.remove()
     assert new.xml.root.raw['qname'][1] == 'replacement'
 
 def test_contextual_views_detect_retyping_without_invalidating_raw_identity():

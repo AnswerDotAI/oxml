@@ -221,6 +221,16 @@ def import_snapshot(source, files):
             'parts': parts, 'semantics': semantics, 'simple_types': primitives}
 
 
+def render_tables(descriptor):
+    versions = descriptor['namespace_versions']
+    ns = ''.join(f'({json.dumps(k)},{json.dumps(v)},{json.dumps(versions.get(k, ""))}),' for k, v in sorted(descriptor['namespaces'].items()))
+    on_off_enums = {e['full_name'] for e in descriptor['enums'].values() if len(e['Facets']) == 2 and {f['Value'] for f in e['Facets']} == {'on', 'off'}}
+    attrs = sorted({(t['qname'], a['QName']) for t in descriptor['types'].values() if not t.get('is_abstract')
+        for a in t['attributes'] if a['Type'].startswith('EnumValue<') and a['Type'][10:-1] in on_off_enums})
+    on_off = ''.join(f'({json.dumps(t)},{json.dumps(a)}),' for t, a in attrs)
+    return f'#[rustfmt::skip]\nconst NAMESPACES: &[(&str, &str, &str)] = &[{ns}];\n#[rustfmt::skip]\nconst ON_OFF_ATTRIBUTES: &[(&str, &str)] = &[{on_off}];\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk', type=Path, default=Path('links/Open-XML-SDK'))
@@ -230,6 +240,7 @@ def main():
     source, files = snapshot(args.sdk, args.revision)
     descriptor = import_snapshot(source, files)
     args.output.write_text(json.dumps(descriptor, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n')
+    args.output.with_name('tables.rs').write_text(render_tables(descriptor))
     print(f"Wrote {args.output}: {len(descriptor['types'])} types from SDK {source['commit']}")
 
 

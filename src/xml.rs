@@ -4,7 +4,7 @@ use crate::schema;
 use pyo3::{prelude::*, types::PyBytes};
 use quick_xml::{encoding::DecodingReader, events::{BytesDecl, BytesStart, Event}, Reader, XmlVersion};
 use serde_json::{json, Value};
-use std::{collections::HashMap, fmt::Write, io::Read, ops::Deref, sync::{Arc, RwLock, RwLockReadGuard}};
+use std::{collections::HashMap, fmt::Write, io::Read, ops::Deref, sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard}};
 
 pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
@@ -291,11 +291,7 @@ impl Document {
     }
     pub fn move_node(&mut self, id: usize, parent: usize, index: usize) -> Result<()> {
         self.check_index(Some(parent), index)?;
-        let mut ancestor = Some(parent);
-        while let Some(p) = ancestor {
-            if p == id { return Err(invalid("Cannot move a node into itself or its descendant")); }
-            ancestor = self.node(p)?.parent;
-        }
+        if self.ancestors(parent)?.any(|p| p == id) { return Err(invalid("Cannot move a node into itself or its descendant")); }
         let (old_parent, old_index) = self.position(id)?;
         self.sequence_mut(old_parent)?.remove(old_index);
         let index = index - usize::from(old_parent == Some(parent) && old_index < index);
@@ -347,6 +343,11 @@ impl Document {
             }
             None
         }))
+    }
+    /// `id` and its ancestors up to the document root.
+    pub fn ancestors(&self, id: usize) -> Result<impl Iterator<Item = usize> + '_> {
+        self.node(id)?;
+        Ok(std::iter::successors(Some(id), |&id| self.live(id).parent))
     }
     pub fn element_ids(&self) -> Vec<usize> { self.descendants(self.root).expect("Document has a live root").collect() }
     pub(crate) fn sequence(&self, parent: Option<usize>) -> Result<&Vec<usize>> {
@@ -638,9 +639,13 @@ impl Xml {
         if !state.live { return Err(stale()); }
         Ok(XmlRead(state))
     }
-    pub fn edit<T>(&self, operation: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
-        let mut state = self.state.write().map_err(|_| invalid("XML state lock was poisoned"))?;
+    fn write(&self) -> Result<RwLockWriteGuard<'_, XmlState>> {
+        let state = self.state.write().map_err(|_| invalid("XML state lock was poisoned"))?;
         if !state.live { return Err(stale()); }
+        Ok(state)
+    }
+    pub fn edit<T>(&self, operation: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
+        let mut state = self.write()?;
         let before = state.document.mutation;
         let result = operation(&mut state.document);
         // Includes partial edits before a failure, without dirtying rejected preconditions.
@@ -651,8 +656,7 @@ impl Xml {
         result
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let mut state = self.state.write().map_err(|_| invalid("XML state lock was poisoned"))?;
-        if !state.live { return Err(stale()); }
+        let mut state = self.write()?;
         if state.cached_bytes.is_none() { state.cached_bytes = Some(state.document.serialize()?.into_bytes()); }
         Ok(state.cached_bytes.as_ref().unwrap().clone())
     }
@@ -666,6 +670,14 @@ impl Xml {
     }
     pub fn attach_document(&self, parent: usize, source: &Document, index: Option<usize>) -> Result<usize> {
         self.edit(|doc| doc.attach_document(parent, source, index))
+    }
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.state.write().unwrap();
+        state.live = false;
+        state.document.nodes.clear();
+        state.document.children.clear();
+        state.cached_bytes = None;
+        state.revision += 1;
     }
 }
 #[pymethods]
@@ -745,25 +757,4 @@ impl Xml {
         self.move_node(id, parent, index)
     }
     pub fn move_node(&self, id: usize, parent: usize, index: usize) -> Result<()> { self.edit(|doc| doc.move_node(id, parent, index)) }
-    pub fn replace(&self, data: &[u8]) -> Result<()> {
-        let parsed = parse_bytes(data)?;
-        self.edit(|doc| {
-            let mut candidate = Document { nodes: vec![None; doc.nodes.len()], root: 0, children: Vec::new(), declaration: parsed.declaration.clone(),
-                mutation: doc.mutation.wrapping_add(1) };
-            for id in &parsed.children { candidate.import(&parsed, *id, None)?; }
-            candidate.set_root()?;
-            *doc = candidate;
-            Ok(())
-        })?;
-        self.state.write().unwrap().cached_bytes = Some(data.to_vec());
-        Ok(())
-    }
-    pub fn invalidate(&self) {
-        let mut state = self.state.write().unwrap();
-        state.live = false;
-        state.document.nodes.clear();
-        state.document.children.clear();
-        state.cached_bytes = None;
-        state.revision += 1;
-    }
 }

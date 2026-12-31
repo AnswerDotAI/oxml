@@ -5,7 +5,7 @@
 # - order: 4
 # - title: Stories and ranges
 from . import _core
-from .model import Element, Tree
+from .model import Element
 
 __all__ = ['Story', 'Range']
 
@@ -21,23 +21,18 @@ class Story:
         if not isinstance(element, Element): raise TypeError('Story requires a live Element')
         self._native = _core.NativeStory(*element._ref, view)
         self.element, self.part_uri = element, part_uri
-    @classmethod
-    def _from_native(cls, native, part_uri=None):
-        result = cls.__new__(cls)
-        result._native, result.part_uri = native, part_uri
-        result.element = Tree(native.xml)._element(native.element_id)
-        return result
     @property
     def view(self): return self._native.view
     @property
     def text(self): return self._native.text
     def range(self, start, end):
         "Return a `Range` for half-open Unicode code-point offsets `[start, end)`."
-        return Range._from_native(self._native.range(start, end), self.part_uri)
+        return Range._from_native(self._native.range(start, end), self)
     def find(self, literal, start=0):
         "Find the first `Range` matching `literal` at or after code-point offset `start`, or return `None`."
         native = self._native.find(literal, start)
-        return None if native is None else Range._from_native(native, self.part_uri)
+        return None if native is None else Range._from_native(native, self)
+    def _marker_range(self, start, end): return Range._from_native(self._native.marker_range(start.node_id, end.node_id), self)
     def _position(self, marker):
         if not self._native.xml.same_state(marker._tree.xml): raise ValueError('Marker belongs to another XML tree')
         return self._native.position(marker.node_id)
@@ -46,9 +41,9 @@ class Range:
     "Text span addressed by Unicode code-point offsets; any XML edit makes the range stale."
     def __init__(self, story, start, end): self._native, self.story = _core.NativeRange(story._native, start, end), story
     @classmethod
-    def _from_native(cls, native, part_uri=None):
+    def _from_native(cls, native, story):
         result = cls.__new__(cls)
-        result._native, result.story = native, Story._from_native(native.story, part_uri)
+        result._native, result.story = native, story
         return result
     @property
     def start(self): return self._native.start
@@ -62,4 +57,8 @@ class Range:
         return self.story.element._tree._element(self._native.paragraph_id)
     def replace(self, text):
         "Replace this span in place (preserving surrounding run formatting) and return a fresh `Range`."
-        return Range._from_native(self._native.replace(text), self.story.part_uri)
+        native = self._native.replace(text)
+        story = self.story
+        if native.story.element_id != story._native.element_id:
+            story = Story(story.element._tree._element(native.story.element_id), story.view, part_uri=story.part_uri)
+        return Range._from_native(native, story)

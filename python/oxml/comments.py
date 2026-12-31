@@ -5,7 +5,7 @@ from itertools import count
 from ._dates import utc_timestamp
 from .build import E, _W, _check_span, _children, _delete_marker, _end_pos, _int_val, _run_text, _story_parts, _unique, e
 from .model import Tree, namespace_uris
-from .text import Range, Story
+from .text import Story
 
 __all__ = ['Comments', 'Comment']
 
@@ -173,9 +173,7 @@ class Comment:
     @property
     def text(self): return Story(self.element).text
     @property
-    def range(self):
-        start, end = self.comments._anchors(self.id)
-        return Range._from_native(self.comments.doc.story._native.marker_range(start.node_id, end.node_id), self.comments.doc.main.uri)
+    def range(self): return self.comments.doc.story._marker_range(*self.comments._anchors(self.id))
     @property
     def parent(self):
         roots = _Roots(self.comments.doc)

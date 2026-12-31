@@ -10,7 +10,7 @@ from pathlib import Path
 from fastcore.basics import patch
 from . import _core
 from ._core import Package, Part
-from .build import E, _canonical_rel, _story_parts, e
+from .build import E, _canonical_rel, e
 from .model import Report, Tree, namespace_uris
 from .text import Story
 from .revisions import Revisions
@@ -24,7 +24,7 @@ from .settings import Settings
 
 __all__ = ['Document', 'Package', 'Part']
 
-_DS, _WP, _R = namespace_uris['ds'], namespace_uris['wp'], namespace_uris['r']
+_DS = namespace_uris['ds']
 _CUSTOM_XML_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml'
 _CUSTOM_XML_PROPS_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps'
 _CUSTOM_XML_PROPS_CT = 'application/vnd.openxmlformats-officedocument.customXmlProperties+xml'
@@ -76,12 +76,6 @@ def _sniff_image(data):
 
 def _emu(pixels, dpi): return (pixels * 914400 + dpi // 2) // dpi
 
-def _peek_drawing_id(pkg):
-    if (ident := pkg._next_drawing_id): return ident
-    mx = max((int(v) for p in _story_parts(pkg) for el in p.xml.elements()
-        if el.qname == (_WP, 'docPr') and (v := el.attribute('', 'id')) and v.isascii() and v.isdigit() and int(v) < 2**32), default=0)
-    return mx + 1
-
 class Document:
     "High-level WordprocessingML document wrapping an Open XML `Package`."
     def __init__(self, package): self.package = package
@@ -127,7 +121,7 @@ class Document:
                 if val is not None and val.upper() == item_id: return pkg.replace_part(item, data)
         eds = E('ds', attr_ns='ds')
         refs = eds.schemaRefs(eds.schemaRef(uri=schema_uri)) if schema_uri is not None else None
-        props_bytes = Tree(eds.datastoreItem(refs, itemID=item_id)).bytes()
+        props_bytes = eds.datastoreItem(refs, itemID=item_id).bytes()
         used = {n.lower() for n in pkg.part_names()}
         item, props = next((f'/customXml/item{n}.xml', f'/customXml/itemProps{n}.xml') for n in count(1)
             if f'/customxml/item{n}.xml' not in used and f'/customxml/itemprops{n}.xml' not in used)
@@ -178,19 +172,9 @@ def add_image(self:Part, data, *, width=None, height=None, description='', conte
         else: width = height * natural[0] // natural[1]
     if width <= 0 or height <= 0: raise ValueError('Image extents must be positive EMUs')
     if width > _I64_MAX or height > _I64_MAX: raise ValueError('Image extent exceeds EMU range')
-    _ = self.content_type
-    if self.uri.lower().endswith('.rels'): raise ValueError('Use content-type/relationship operations for OPC metadata')
     ewp, ea, epic = E('wp'), E('a'), E('pic')
     if description: Tree(ewp.docPr(descr=description))
-    pkg = self._package
-    drawing_id = _peek_drawing_id(pkg)
-    ext = _IMG_EXT.get(content_type, 'bin')
-    directory = pkg.main_part.rsplit('/', 1)[0]
-    used = {n.lower() for n in pkg.part_names()}
-    uri = next(f'{directory}/media/image{n}.{ext}' for n in count(1) if f'{directory}/media/image{n}.{ext}'.lower() not in used)
-    pkg.add_part(uri, content_type, data)
-    rid = pkg.add_relationship(self.uri, f'{_R}/image', uri)
-    pkg._next_drawing_id = min(drawing_id + 1, 2**32 - 1)
+    rid, drawing_id = self._add_media(_IMG_EXT.get(content_type, 'bin'), content_type, data)
     nv = epic.nvPicPr(epic.cNvPr(id=drawing_id, name=f'Picture {drawing_id}', descr=description), epic.cNvPicPr())
     blip = epic.blipFill(ea.blip(r__embed=rid), ea.stretch(ea.fillRect()))
     sp = epic.spPr(ea.xfrm(ea.off(x=0, y=0), ea.ext(cx=width, cy=height)), ea.prstGeom(ea.avLst(), prst='rect'))

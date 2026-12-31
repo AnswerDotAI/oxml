@@ -6,7 +6,7 @@ from datetime import datetime
 from . import _core
 from ._dates import lexical
 from .build import E, _unique_child
-from .model import Tree, namespace_uris
+from .model import namespace_uris
 
 __all__ = ['Properties']
 
@@ -47,7 +47,7 @@ class Properties(MutableMapping):
                 child.set_attribute(_XSI, 'type', 'dcterms:W3CDTF', 'xsi')
             return
         attrs = {'xsi__type': 'dcterms:W3CDTF'} if prefix == 'dcterms' else {}
-        data = Tree(E(prefix, ns={'xsi': _XSI})(name, value, **attrs)).bytes()
+        data = E(prefix, ns={'xsi': _XSI})(name, value, **attrs).bytes()
         (part or self._part(True)).xml.root.append_xml(data)
     def __delitem__(self, name): self._get(name).delete()
     def __iter__(self): return iter(self._keys())

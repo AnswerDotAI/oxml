@@ -136,6 +136,7 @@ def test_invalid_operations_are_atomic():
                       lambda: package.remove_part(package.main_part),
                       lambda: package.replace_part('/_rels/.rels', b'bad'),
                       lambda: package.replace_part('/[Content_Types].xml', package.read_part('/[Content_Types].xml')),
+                      lambda: package.set_content_type('/_rels/.rels', 'application/vnd.openxmlformats-package.relationships+xml'),
                       lambda: package.add_relationship('/', REL_TYPE, '../outside.bin'),
                       lambda: package.add_relationship('/', REL_TYPE, 'missing.bin'),
                       lambda: package.remove_relationship('/', 'rId1')]:

@@ -73,7 +73,7 @@ def test_restart_preserves_real_overrides_definition_and_opaque_metadata(tmp_pat
     part = doc.part('NumberingDefinitionsPart')
     rel, = [r for r in doc.package.relationships(doc.main.uri) if doc.package.relationship_part(doc.main.uri, r['id']) == part.uri]
     doc.package.add_part('/custom/lists.xml', part.content_type, part.read_bytes())
-    doc.package.remove_part(part.uri)
+    part.remove()
     doc.package.add_relationship(doc.main.uri, rel['type'], '/custom/lists.xml')
     numbering = Numbering(doc)
     original = numbering[2]

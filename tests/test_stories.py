@@ -36,18 +36,19 @@ def test_shared_relocated_footer_is_one_story_and_validated_once():
     rel = next(r for r in doc.package.relationships(doc.main.uri) if r['type'] == R+'footer')
     old = doc.package.part(doc.package.relationship_part(doc.main.uri, rel['id']))
     content_type, data, links = old.content_type, old.read_bytes(), doc.package.relationships(old.uri)
-    doc.package.remove_part(old.uri)
+    old.remove()
     part = doc.package.add_part('/elsewhere/shared.xml', content_type, data)
     doc.package.add_relationship(doc.main.uri, R+'footer', part.uri, relationship_id=rel['id'])
     doc.package.add_relationship(doc.main.uri, R+'footer', part.uri)
     for r in links: doc.package.add_relationship(part.uri, r['type'], r['target'], r['target_mode'], r['id'])
+    doc.package.add_relationship('/', 'urn:opaque', part.uri)
     footers = [s for s in doc.stories() if s.element.raw['qname'][1] == 'ftr']
     assert len(footers) == 1 and footers[0].part_uri == part.uri
     assert not [i for i in doc.validate()['issues'] if i['part_uri'] == part.uri]
     part.xml.root(e.body(), index=part.xml.xml.child_count(part.xml.root.node_id))  # Deliberately invalid footer child.
     before = doc.bytes()
     report = doc.validate()
-    assert report['scope']['part_uris'].count(part.uri) == 1
+    assert report['scope']['part_uris'].count(part.uri) == 1 and f'opaque-part:{part.uri}' not in report['coverage']['gaps']
     assert [(i['rule_id'], i['node']) for i in report['issues'] if i['part_uri'] == part.uri and i['category'] == 'schema'] == [('child-particle', part.xml.root.children[-1].node_id)]
     assert doc.bytes() == before
     part.replace(e.document(e.body()).bytes())  # Valid XML vocabulary, but the wrong root for a footer part.
