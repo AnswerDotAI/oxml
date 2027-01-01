@@ -183,3 +183,26 @@ def test_range_paragraph_is_the_containing_element():
     first, second = body(e.p(e.r(e.t('alpha')))), body(e.p(e.r(e.t('beta'))))
     assert doc.story.find('beta').paragraph.node_id == second.node_id and doc.story.find('alpha').paragraph.node_id == first.node_id
     with pytest.raises(ValueError): doc.story.range(4, 7).paragraph
+
+
+def test_block_markers_and_table_metadata_and_table_revision_protection():
+    doc = Document.open(FIXTURE.parent.parent/'reviews/powertools/RP024-ParagraphMark-rPr-Change.docx')
+    assert '\ufffc' not in doc.story.text
+    bm = doc.bookmarks['_GoBack']
+    assert bm.range.text == ''
+    bm.remove()
+    assert doc.bookmarks.find('_GoBack') is None
+    doc = Document.new()
+    body = next(doc.main.xml.elements(w.Body))
+    doc.main.xml.root.insert_xml(0, e.background().bytes())
+    tbl = body(e.tbl(e.tblGrid(e.gridCol(w='100')), e.tr(e.tblPrEx(), e.tc(e.p(e.r(e.t('cell')))))))
+    assert doc.story.text == 'cell'
+    grid, trex = next(tbl.elements(w.TableGrid)), next(tbl.elements(w.TablePropertyExceptions))
+    for host, rev in [(grid, e.tblGridChange(e.tblGrid(), id='1')), (trex, e.tblPrExChange(e.tblPrEx(), id='2', author='A'))]:
+        added = host(rev)
+        with pytest.raises(NotImplementedError): doc.story.find('cell').replace('x')
+        added.delete()
+    body.insert_xml(len(body.children), f'<w:p xmlns:w="{W}"><w:pPr><w:rPr><w:del w:id="9" w:author="A"/></w:rPr></w:pPr><w:r><w:t>a</w:t></w:r></w:p>'.encode())
+    body(e.bookmarkEnd(id='9'))
+    body(e.p(e.r(e.t('b'))))
+    assert doc.story.text == 'cell\nab'

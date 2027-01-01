@@ -71,11 +71,12 @@ enum Payload { Xml(Key), Bytes(Vec<u8>) }
 type Relationships = Vec<(String, String, String, String)>;
 #[derive(PartialEq, Eq)]
 struct Dependencies { parts: BTreeMap<String, (String, Payload)>, relationships: BTreeMap<String, Relationships> }
-fn collect_rels(package: &package::PackageData, uri: &str, rels: impl Iterator<Item = package::Relationship>, keep_id: bool) -> Result<Relationships> {
+fn collect_rels(package: &package::PackageData, rels: impl Iterator<Item = package::Relationship>, keep_id: bool) -> Result<Relationships> {
     let mut out = rels.map(|r| {
         let kind = r.canonical_kind().into_owned();
-        let target = if r.mode == "External" { r.target } else { package.relationship_target(uri, &r.target)? };
-        Ok((if keep_id { r.id } else { String::new() }, kind, target, r.mode))
+        let mode = r.mode().to_string();
+        let target = match r.target_uri { Some(uri) => package.existing(&uri)?, None => r.target };
+        Ok((if keep_id { r.id } else { String::new() }, kind, target, mode))
     }).collect::<Result<Relationships>>()?;
     out.sort();
     Ok(out)
@@ -90,13 +91,13 @@ fn dependencies(package: &Package) -> Result<(Dependencies, Links)> {
                 | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties"
         )
     });
-    relationships.insert("/".into(), collect_rels(&package, "/", root, false)?);
+    relationships.insert("/".into(), collect_rels(&package, root, false)?);
     let main_rels = package.relationships(&main)?.into_iter().filter(|r| {
         if r.canonical_kind() != text::HYPERLINK { return true; }
-        links.insert(r.id.clone(), (r.mode == "External").then(|| r.target.clone()));
-        r.mode != "External"
+        links.insert(r.id.clone(), r.target_uri.is_none().then(|| r.target.clone()));
+        r.target_uri.is_some()
     });
-    relationships.insert(main.clone(), collect_rels(&package, &main, main_rels, true)?);
+    relationships.insert(main.clone(), collect_rels(&package, main_rels, true)?);
     for uri in package.part_names().into_iter().filter(|n| !package::is_metadata(n) && *n != main) {
         let ct = package.content_type(&uri)?;
         if matches!(
@@ -110,7 +111,7 @@ fn dependencies(package: &Package) -> Result<(Dependencies, Links)> {
         } else { Payload::Bytes(package.data(&uri)?) };
         parts.insert(uri.clone(), (ct, payload));
         let rels = package.relationships(&uri)?;
-        relationships.insert(uri.clone(), collect_rels(&package, &uri, rels.into_iter(), true)?);
+        relationships.insert(uri.clone(), collect_rels(&package, rels.into_iter(), true)?);
     }
     Ok((Dependencies { parts, relationships }, links))
 }
@@ -226,7 +227,7 @@ fn cut(source: &mut Document, start: usize, end: usize, whole: bool) -> Result<V
     let keep: HashSet<_> = bookmark_pairs(source, nodes).into_iter().flatten().collect();
     nodes.iter().filter(|&&id| !bookmark_marker(source, id) || keep.contains(&id)).map(|&id| source.subtree(id)).collect()
 }
-fn region_diff(doc: &mut Document, scope: usize, region: &Region, cx: &Cx, metadata: &mut Metadata) -> Result<()> {
+fn region_diff(doc: &mut Document, region: &Region, cx: &Cx, metadata: &mut Metadata) -> Result<()> {
     for &id in &region.old { expand_links(doc, id, &cx.links[0])?; }
     let mut scratches = region.new.iter().map(|&id| {
         let mut copy = cx.revised.subtree(id)?;
@@ -248,26 +249,23 @@ fn region_diff(doc: &mut Document, scope: usize, region: &Region, cx: &Cx, metad
             });
             start += len + 1;
         }
-        let (parts, multiline) = text::prepare_parts(doc, scope, region.position + op.old.start, region.position + op.old.end, replacement.contains('\n'))?;
-        revisions::apply_replacement(doc, scope, parts, chunks, multiline, metadata)?;
+        let parts = text::prepare_parts(doc, doc.root, region.position + op.old.start, region.position + op.old.end, replacement.contains('\n'))?;
+        revisions::apply_replacement(doc, text::Replacement { parts, chunks }, metadata)?;
     }
-    pair_properties(doc, scope, region, &mut scratches, chars.len(), metadata)
+    pair_properties(doc, region, &mut scratches, chars.len(), metadata)
 }
 /// Result paragraphs of a story range as `(position, paragraph)`, grouped: paragraphs joined by a deleted mark share one revised paragraph.
-fn groups(doc: &Document, scope: usize, start: usize, end: usize, trailing: bool) -> Result<Vec<Vec<(usize, usize)>>> {
-    let (mut result, mut group_end): (Vec<Vec<(usize, usize)>>, Option<usize>) = (Vec::new(), None);
-    for row in text::paragraphs(doc, scope, View::Current)? {
+fn groups(doc: &Document, start: usize, end: usize, trailing: bool) -> Result<Vec<Vec<(usize, usize)>>> {
+    let mut result: Vec<Vec<(usize, usize)>> = Vec::new();
+    for row in text::paragraphs(doc, doc.root, View::Current)? {
         let Some(paragraph) = row.paragraph else { continue; };
         if row.position < start || row.position + row.projection.len > end || trailing && row.position == end { continue; }
-        match result.last_mut() {
-            Some(group) if group_end == Some(row.position) => group.push((row.position, paragraph)), _ => result.push(vec![(row.position, paragraph)])
-        }
-        group_end = Some(row.position + row.projection.len);
+        match result.last_mut() { Some(group) if !row.separated => group.push((row.position, paragraph)), _ => result.push(vec![(row.position, paragraph)]) }
     }
     Ok(result)
 }
 /// A retained paragraph records a property history; an inserted one takes the revised properties outright, as Word writes them.
-fn paragraph_properties(doc: &mut Document, scope: usize, last: usize, revised: &Document, metadata: &mut Metadata) -> Result<()> {
+fn paragraph_properties(doc: &mut Document, last: usize, revised: &Document, metadata: &mut Metadata) -> Result<()> {
     let right = revised.root;
     let inserted = text::marks(doc, last).iter().any(|&mark| text::name(doc, mark) == Some("ins"));
     let (left, right_keyer) = (Keyer::main(doc, None), Keyer::main(revised, None));
@@ -283,12 +281,12 @@ fn paragraph_properties(doc: &mut Document, scope: usize, last: usize, revised: 
     }
     if left.props(last, "pPr", revisions::PPR_TAILS)? != right_keyer.props(right, "pPr", revisions::PPR_TAILS)? {
         let properties = revisions::base_properties(revised, text::child(revised, right, "pPr"), "pPr")?;
-        if inserted { replace_properties(doc, last, &properties)?; } else { revisions::format(doc, scope, last, &properties, metadata)?; }
+        if inserted { replace_properties(doc, last, &properties)?; } else { revisions::format(doc, last, &properties, metadata)?; }
     }
     Ok(())
 }
 /// Pair the group's fields with the revised paragraph's by position; a changed instruction replaces the whole field.
-fn field_instructions(doc: &mut Document, scope: usize, group: &[(usize, usize)], revised: &mut Document, metadata: &mut Metadata) -> Result<()> {
+fn field_instructions(doc: &mut Document, group: &[(usize, usize)], revised: &mut Document, metadata: &mut Metadata) -> Result<()> {
     let mut fields = Vec::new();
     for &(position, paragraph) in group {
         let offset = position - group[0].0;
@@ -304,7 +302,7 @@ fn field_instructions(doc: &mut Document, scope: usize, group: &[(usize, usize)]
         let projected = text::paragraph(doc, *paragraph, View::Current)?;
         let part = text::preflight(doc, *paragraph, &projected, field.start, field.end, false, true)?;
         let chunk = cut(revised, new.start, new.end, true)?;
-        revisions::apply_replacement(doc, scope, vec![part], vec![chunk], false, metadata)?;
+        revisions::apply_replacement(doc, text::Replacement { parts: vec![part], chunks: vec![chunk] }, metadata)?;
         replaced.push((new.start, new.end));
     }
     Ok(())
@@ -333,17 +331,17 @@ fn run_formatting(doc: &Document, group: &[(usize, usize)], revised: &Document) 
     Ok(result)
 }
 /// Compare paragraph and run properties, and field instructions, between the result's current-view paragraphs and the revised paragraphs they now equal in text.
-fn pair_properties(doc: &mut Document, scope: usize, region: &Region, scratches: &mut [Document], len: usize, metadata: &mut Metadata) -> Result<()> {
+fn pair_properties(doc: &mut Document, region: &Region, scratches: &mut [Document], len: usize, metadata: &mut Metadata) -> Result<()> {
     if region.new.is_empty() { return Ok(()); }
-    let groups = groups(doc, scope, region.position, region.position + len, region.trailing)?;
+    let groups = groups(doc, region.position, region.position + len, region.trailing)?;
     if groups.len() != region.new.len() { return Err(Error::Invalid("Comparison produced an unexpected paragraph count".into())); }
     for (group, revised) in groups.iter().zip(scratches.iter_mut()) {
-        paragraph_properties(doc, scope, group.last().unwrap().1, revised, metadata)?;
-        field_instructions(doc, scope, group, revised, metadata)?;
+        paragraph_properties(doc, group.last().unwrap().1, revised, metadata)?;
+        field_instructions(doc, group, revised, metadata)?;
         for (paragraph, start, end, properties) in run_formatting(doc, group, revised)? {
             let projected = text::paragraph(doc, paragraph, View::Current)?;
             let selection = text::preflight(doc, paragraph, &projected, start, end, false, false)?;
-            for run in text::isolate(doc, selection, false)?.runs { revisions::format(doc, scope, run, &properties, metadata)?; }
+            for run in text::isolate(doc, selection, false)?.runs { revisions::format(doc, run, &properties, metadata)?; }
         }
     }
     Ok(())
@@ -366,8 +364,7 @@ fn settle_bookmarks(doc: &mut Document, scope: usize, metadata: &mut Metadata) -
             let parent = parent.unwrap();
             if text::name(doc, parent) == Some("del") { continue; }
             if text::name(doc, parent) != Some("p") { return Err(unsupported("Moved bookmark markers in unsupported containers")); }
-            let deletion = metadata.element("del", None)?;
-            let wrapper = text::attach(doc, parent, index, &deletion)?;
+            let wrapper = metadata.insert(doc, parent, index, "del")?;
             doc.move_node(id, wrapper, 0)?;
         }
     }
@@ -410,7 +407,7 @@ fn plan_paragraphs(doc: &Document, rows: &HashMap<usize, &Row>, old: &[usize], c
     if old.is_empty() || new.is_empty() { return Err(unsupported("Paragraph changes beside tables need a neighbouring paragraph")); }
     let revised = cx.revised;
     let old_keys = old.iter()
-        .map(|id| rows.get(id).map(|row| row.projection.text.as_str()).ok_or_else(|| Error::Invalid("Paragraph is outside the comparison story".into())))
+        .map(|&id| rows.get(&id).map(|row| row.projection.text.as_str()).ok_or_else(|| Error::Invalid("Paragraph is outside the comparison story".into())))
         .collect::<Result<Vec<_>>>()?;
     let new_texts = new.iter().map(|&id| Ok(text::paragraph(revised, id, View::Current)?.text)).collect::<Result<Vec<_>>>()?;
     let new_keys = new_texts.iter().map(String::as_str).collect::<Vec<_>>();
@@ -459,9 +456,7 @@ fn plan(doc: &Document, rows: &HashMap<usize, &Row>, old_parent: usize, cx: &Cx,
     plan_paragraphs(doc, rows, old_groups.next().unwrap(), cx, new_groups.next().unwrap(), regions)
 }
 fn comparable_body(doc: &Document) -> Result<usize> {
-    if doc.descendants(doc.root)?.any(|id| text::revision_name(doc, id).is_some()) {
-        return Err(unsupported("Resolve existing revisions before comparing documents"));
-    }
+    if revisions::contains(doc, doc.root)? { return Err(unsupported("Resolve existing revisions before comparing documents")); }
     let body = text::child(doc, doc.root, "body").ok_or_else(|| Error::Invalid("Expected a document body".into()))?;
     if doc.element_children(doc.root)?.any(|id| id != body) { return Err(unsupported("Extra document-root content is unsupported")); }
     Ok(body)
@@ -497,7 +492,7 @@ pub fn compare_packages(original: &Package, revised: &Package, author: &str, dat
         let by_id = rows.iter().filter_map(|row| row.paragraph.map(|p| (p, row))).collect();
         let mut regions = Vec::new();
         plan(doc, &by_id, text::child(doc, doc.root, "body").unwrap(), &cx, text::child(&new_doc, new_doc.root, "body").unwrap(), &mut regions)?;
-        for region in regions.iter().rev() { region_diff(doc, doc.root, region, &cx, &mut metadata)?; }
+        for region in regions.iter().rev() { region_diff(doc, region, &cx, &mut metadata)?; }
         settle_bookmarks(doc, doc.root, &mut metadata)
     })?;
     Ok(result)

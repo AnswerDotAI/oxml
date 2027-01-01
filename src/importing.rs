@@ -1,7 +1,7 @@
 //! Selected subtree import with per-operation dependency and identifier maps.
 use crate::{
-    error::{invalid, unique, unsupported, Result}, package::{Package, PackageData, Relationship}, package_schema::{declared, story_parts},
-    schema::{insertion_position, MC}, text::{self, children, unique_child, HYPERLINK, R, W, W14}, xml::{Attribute, Document, Element, Xml}
+    error::{invalid, unique, unsupported, Result}, package::{Package, PackageData, Relationship}, package_schema::{declared, story_parts}, revisions,
+    schema::{insertion_position, mc_ignorable_uris, MC}, text::{self, children, unique_child, HYPERLINK, R, W, W14}, xml::{Attribute, Document, Element, Xml}
 };
 use pyo3::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,7 +26,7 @@ fn find_id(doc: &Document, root: usize, local: &str, attr: &str, value: i64) -> 
     Ok(found)
 }
 fn integer(value: Option<&str>, radix: u32) -> Result<i64> {
-    i64::from_str_radix(value.ok_or_else(|| invalid("Missing imported identifier"))?, radix).map_err(|_| invalid("Invalid imported identifier"))
+    i64::from_str_radix(value.ok_or_else(|| invalid("Missing imported identifier"))?.trim(), radix).map_err(|_| invalid("Invalid imported identifier"))
 }
 
 fn fresh(value: &str, used: &mut HashSet<String>, limit: usize) -> String {
@@ -45,12 +45,10 @@ fn detach(source: &Document, id: usize) -> Result<Document> {
     let mut namespaces = BTreeSet::new();
     for anc in source.ancestors(id)?.skip(1) {
         if let Some(e) = source.live(anc).element() {
-            for attr in e.attributes.iter().filter(|a| a.name.uri == MC) {
-                if attr.name.local != "Ignorable" { return Err(unsupported("Inherited MC directives other than Ignorable are unsupported")); }
-                for prefix in attr.value.split_whitespace() {
-                    namespaces.insert(e.namespace(prefix).ok_or_else(|| invalid("Unbound inherited Ignorable prefix"))?.to_string());
-                }
+            if e.attributes.iter().any(|a| a.name.uri == MC && a.name.local != "Ignorable") {
+                return Err(unsupported("Inherited MC directives other than Ignorable are unsupported"));
             }
+            namespaces.extend(mc_ignorable_uris(e)?);
         }
     }
     if namespaces.is_empty() { return Ok(copy); }
@@ -96,7 +94,7 @@ impl Used {
         if let Some((_, xml)) = declared(destination, NUMBERING, false)? { parts.push(xml); }
         for xml in parts {
             let doc = xml.read()?;
-            for id in doc.element_ids() {
+            for id in doc.descendants(doc.root)? {
                 let e = doc.element(id)?;
                 for (i, value) in identifiers(e) { used.ids.entry(i.kind).or_default().insert(integer(Some(value), i.radix)?); }
                 if e.name.expanded() == (W, "bookmarkStart") { used.bookmark_names.extend(e.attribute(W, "name").map(str::to_owned)); }
@@ -138,13 +136,12 @@ fn add_image(destination: &mut PackageData, source: &str, content_type: &str, da
     Ok(uri)
 }
 
-fn rewrite_rels(batch: &mut [(String, Document)], by_uri: Option<&HashMap<String, HashMap<String, String>>>) -> Result<()> {
-    let Some(by_uri) = by_uri else { return Ok(()) };
+fn rewrite_rels(batch: &mut [(String, Document)], kind: Kind, idents: &BTreeMap<RelationshipKey, String>) -> Result<()> {
+    if idents.is_empty() { return Ok(()); }
     for (uri, doc) in batch {
-        let Some(map) = by_uri.get(uri) else { continue };
         for id in doc.element_ids() {
             let updates: Vec<_> = doc.element(id)?.attributes.iter().filter(|a| is_relationship(a))
-                .map(|a| (a.name.uri.clone(), a.name.local.clone(), map[&a.value].as_str())).collect();
+                .map(|a| (a.name.uri.clone(), a.name.local.clone(), idents[&(uri.clone(), kind, a.value.clone())].as_str())).collect();
             for (u, l, v) in updates { doc.set_attribute(id, &u, &l, v, None)?; }
         }
     }
@@ -215,15 +212,18 @@ impl<'a> Import<'a> {
         relationship.kind = relationship.canonical_kind().into_owned();
         let image = relationship.kind == format!("{R}/image");
         if !image && relationship.kind != HYPERLINK { return Err(unsupported(format!("Unsupported imported relationship: {}", relationship.kind))); }
-        let target = if relationship.mode != "Internal" { relationship.target.clone() }
-        else if image {
-            let src = self.source.relationship_target(uri, &relationship.target)?;
-            if !self.images.contains_key(&src) {
-                if !self.source.relationships(&src)?.is_empty() { return Err(unsupported("Image has additional package dependencies")); }
-                self.images.insert(src.clone(), (self.source.content_type(&src)?, self.source.data(&src)?));
+        let target = match &relationship.target_uri {
+            None => relationship.target.clone(),
+            Some(target_uri) if image => {
+                let src = self.source.existing(target_uri)?;
+                if !self.images.contains_key(&src) {
+                    if !self.source.relationships(&src)?.is_empty() { return Err(unsupported("Image has additional package dependencies")); }
+                    self.images.insert(src.clone(), (self.source.content_type(&src)?, self.source.data(&src)?));
+                }
+                src
             }
-            src
-        } else { return Err(unsupported("Internal hyperlink package targets are unsupported")); };
+            Some(_) => return Err(unsupported("Internal hyperlink package targets are unsupported")),
+        };
         self.relationships.insert(key, (relationship, target));
         Ok(())
     }
@@ -234,7 +234,7 @@ impl<'a> Import<'a> {
         for id in doc.element_ids() {
             let e = doc.element(id)?.clone();
             let name = e.name.expanded();
-            if text::revision_name(&doc, id).is_some() || matches!(
+            if revisions::is_revision_name(name) || matches!(
                 name, (
                     W, "commentRangeStart" | "commentRangeEnd" | "commentReference" | "annotationRef" | "footnoteReference" | "endnoteReference" | "sectPr"
                         | "altChunk" | "object" | "sdt" | "fldSimple" | "fldChar" | "instrText" | "dataBinding" | "lvlPicBulletId" | "permStart" | "permEnd"
@@ -258,14 +258,14 @@ impl<'a> Import<'a> {
             }
             if matches!(name, (W, "bookmarkStart" | "bookmarkEnd")) {
                 let key = (uri.to_string(), integer(word("id"), 10)?);
-                let bookmark = self.bookmarks.entry(key).or_insert_with(|| Bookmark { id: self.used.allocate("bookmark", 10), ..Default::default() });
-                set_word_attribute(&mut doc, id, "id", &bookmark.id)?;
-                if name.1 == "bookmarkEnd" { bookmark.ends += 1; } else {
-                    bookmark.starts += 1;
+                let bm = self.bookmarks.entry(key).or_insert_with(|| Bookmark { id: self.used.allocate("bookmark", 10), ..Default::default() });
+                set_word_attribute(&mut doc, id, "id", &bm.id)?;
+                if name.1 == "bookmarkEnd" { bm.ends += 1; } else {
+                    bm.starts += 1;
                     let old = word("name").filter(|n| !n.is_empty()).ok_or_else(|| invalid("Bookmark has no name"))?;
                     let new = fresh(old, &mut self.used.bookmark_names, 40);
                     set_word_attribute(&mut doc, id, "name", &new)?;
-                    bookmark.name = Some((old.to_string(), new));
+                    bm.name = Some((old.to_string(), new));
                 }
             }
             for attr in e.attributes.iter().filter(|a| is_relationship(a)) { self.relationship((uri.to_string(), kind, attr.value.clone()))?; }
@@ -274,19 +274,20 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    /// Point links to imported bookmarks at their new names.
+    /// Point links to imported bookmarks in the same source part at their new names.
     fn map_anchors(&mut self) -> Result<()> {
         let mut names = HashMap::new();
-        for bookmark in self.bookmarks.values() {
+        for ((uri, _), bookmark) in &self.bookmarks {
             if bookmark.starts != 1 || bookmark.ends != 1 { return Err(unsupported("Import must include complete, unique bookmark ranges")); }
             let (old, new) = bookmark.name.as_ref().unwrap();
-            if names.insert(old.as_str(), new).is_some() { return Err(invalid("Ambiguous imported bookmark name")); }
+            if names.insert((uri.as_str(), old.as_str()), new).is_some() { return Err(invalid("Ambiguous imported bookmark name")); }
         }
-        for (_, doc) in self.entries.values_mut().flatten() {
+        let Some(content) = self.entries.get_mut(&Kind::Content) else { return Ok(()) };
+        for (uri, doc) in content {
             for id in doc.element_ids() {
                 if text::name(doc, id) != Some("hyperlink") || doc.attribute(id, R, "id").is_some() { continue; }
                 let Some(anchor) = doc.attribute(id, W, "anchor") else { continue };
-                let new = names.get(anchor).ok_or_else(|| unsupported("Internal hyperlink target is outside the imported content"))?;
+                let new = names.get(&(uri.as_str(), anchor)).ok_or_else(|| unsupported("Internal hyperlink target is outside the imported content"))?;
                 set_word_attribute(doc, id, "anchor", new)?;
             }
         }
@@ -306,15 +307,16 @@ impl<'a> Import<'a> {
         }
         let image_uris: HashMap<_, _> =
             self.images.into_iter().map(|(s, (ct, d))| Ok((s.clone(), add_image(self.destination, &s, &ct, &d)?))).collect::<Result<_>>()?;
-        let mut idents: HashMap<Kind, HashMap<String, HashMap<String, String>>> = HashMap::new();
-        for ((src, kind, id), (rel, target)) in self.relationships {
-            let target = if rel.mode == "Internal" { &image_uris[&target] } else { &target };
-            let ident = self.destination.add_relationship(&targets[&kind].0, &rel.kind, target, &rel.mode, None)?;
-            idents.entry(kind).or_default().entry(src).or_default().insert(id, ident);
+        let mut idents: BTreeMap<RelationshipKey, String> = BTreeMap::new();
+        for (key, (rel, target)) in self.relationships {
+            let mode = rel.mode();
+            let target = if rel.target_uri.is_some() { &image_uris[&target] } else { &target };
+            let ident = self.destination.add_relationship(&targets[&key.1].0, &rel.kind, target, mode, None)?;
+            idents.insert(key, ident);
         }
         let mut result = Vec::new();
         for (kind, mut batch) in self.entries {
-            rewrite_rels(&mut batch, idents.get(&kind))?;
+            rewrite_rels(&mut batch, kind, &idents)?;
             let (_, xml, parent) = &targets[&kind];
             let added = xml.edit(|doc| {
                 batch.iter().enumerate().map(|(i, (_, item))| {

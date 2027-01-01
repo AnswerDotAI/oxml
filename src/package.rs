@@ -78,7 +78,7 @@ fn resolve_target(source: &str, target: &str) -> Result<String> {
     }
     let result = format!("/{}", segments.join("/"));
     part_uri(&result)?;
-    if result == TYPES || rels_source(&result).is_some() { return Err(invalid("Internal relationships cannot target package metadata")); }
+    if is_metadata(&result) { return Err(invalid("Internal relationships cannot target package metadata")); }
     Ok(result)
 }
 
@@ -91,15 +91,14 @@ pub(crate) fn is_metadata(uri: &str) -> bool { uri.eq_ignore_ascii_case(TYPES) |
 /// Check content types, or the relationships of the part `source`.
 fn check_metadata(doc: &Document, source: Option<&str>) -> Result<()> {
     let root = doc.node(doc.root)?;
-    let name = &root.element().unwrap().name;
-    let (namespace, local, kinds): (_, _, &[&str]) =
+    let (ns, local, kinds): (_, _, &[&str]) =
         if source.is_some() { (REL_NS, "Relationships", &["Relationship"]) } else { (CT_NS, "Types", &["Default", "Override"]) };
-    if name.uri != namespace || name.local != local { return Err(invalid("Invalid OPC metadata root")); }
+    if root.element().unwrap().name.expanded() != (ns, local) { return Err(invalid("Invalid OPC metadata root")); }
     let mut keys = HashSet::new();
     for &id in &root.children {
         let node = doc.node(id)?;
         match &node.kind {
-            NodeKind::Element(e) if e.name.uri == namespace => {
+            NodeKind::Element(e) if e.name.uri == ns => {
                 let kind = e.name.local.as_str();
                 if !kinds.contains(&kind) { return Err(invalid(format!("Unsupported OPC metadata element: {kind}"))); }
                 for &child in &node.children {
@@ -154,8 +153,11 @@ fn append_record(doc: &mut Document, local: &str, attributes: &[(&str, &str)]) -
 }
 
 #[derive(Clone)]
-pub struct Relationship { node_id: usize, pub id: String, pub kind: String, pub target: String, pub mode: String }
-impl Relationship { pub(crate) fn canonical_kind(&self) -> Cow<'_, str> { canonical_relationship_kind(&self.kind) } }
+pub struct Relationship { node_id: usize, pub id: String, pub kind: String, pub target: String, pub target_uri: Option<String> }
+impl Relationship {
+    pub fn mode(&self) -> &'static str { if self.target_uri.is_some() { "Internal" } else { "External" } }
+    pub(crate) fn canonical_kind(&self) -> Cow<'_, str> { canonical_relationship_kind(&self.kind) }
+}
 
 pub struct PackageData {
     original: Arc<[u8]>, archive: ZipArchive<Cursor<Arc<[u8]>>>, names: BTreeMap<String, String>, changes: BTreeMap<String, Option<Vec<u8>>>, main: String,
@@ -186,7 +188,7 @@ impl PackageData {
             next_drawing_id: 0 };
         let mains = package.rels("/", |r| r.attribute("", "Type").is_some_and(is_office_document) && r.attribute("", "TargetMode") != Some("External"))?;
         let [main] = mains.as_slice() else { return Err(invalid("DOCX needs exactly one internal officeDocument package relationship")) };
-        package.main = package.relationship_target("/", &main.target)?;
+        package.main = package.existing(main.target_uri.as_deref().unwrap())?;
         if package.content_type(&package.main.clone())? != MAIN_CT { return Err(invalid("The officeDocument part is not a DOCX document main part")); }
         Ok(package)
     }
@@ -259,8 +261,9 @@ impl PackageData {
         let doc = xml.read()?;
         Ok(records(&doc).filter(|(_, record)| keep(record)).map(|(node_id, record)| {
             let get = |name| record.attribute("", name).unwrap().to_string();
-            Relationship { node_id, id: get("Id"), kind: get("Type"), target: get("Target"),
-                mode: record.attribute("", "TargetMode").unwrap_or("Internal").into() }
+            let target = get("Target");
+            let target_uri = (record.attribute("", "TargetMode").unwrap_or("Internal") == "Internal").then(|| resolve_target(source, &target).unwrap());
+            Relationship { node_id, id: get("Id"), kind: get("Type"), target, target_uri }
         }).collect())
     }
 
@@ -352,12 +355,14 @@ impl PackageData {
 
     fn peek_drawing_id(&mut self) -> Result<u32> {
         if self.next_drawing_id != 0 { return Ok(self.next_drawing_id); }
-        let wp = crate::schema::namespace("wp");
+        let (wp, pic) = (crate::schema::namespace("wp"), crate::schema::namespace("pic"));
         let mut max = 0u32;
         for xml in crate::package_schema::story_parts(self)? {
             let doc = xml.read()?;
-            max = doc.nodes.iter().flatten().filter_map(|n| n.element().filter(|e| e.name.expanded() == (wp, "docPr"))?.attribute("", "id")?.parse().ok())
-                .fold(max, u32::max);
+            max = doc.nodes.iter().flatten().filter_map(|n| {
+                n.element().filter(|e| matches!(e.name.expanded(), (u, "docPr") if u == wp) || matches!(e.name.expanded(), (u, "cNvPr") if u == pic))?
+                    .attribute("", "id")?.trim().parse().ok()
+            }).fold(max, u32::max);
         }
         Ok(max.saturating_add(1))
     }
@@ -372,11 +377,11 @@ impl PackageData {
         let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
         let mut default = None;
         for (_, record) in records(&doc) {
-            if record.name.local == "Override" && required(record, "PartName")?.eq_ignore_ascii_case(&name) {
-                return Ok(required(record, "ContentType")?.into());
+            if record.name.local == "Override" && record.attribute("", "PartName").unwrap().eq_ignore_ascii_case(&name) {
+                return Ok(record.attribute("", "ContentType").unwrap().into());
             }
-            if record.name.local == "Default" && required(record, "Extension")?.eq_ignore_ascii_case(extension) {
-                default = Some(required(record, "ContentType")?.to_string());
+            if record.name.local == "Default" && record.attribute("", "Extension").unwrap().eq_ignore_ascii_case(extension) {
+                default = Some(record.attribute("", "ContentType").unwrap().to_string());
             }
         }
         default.ok_or_else(|| invalid(format!("No content type for OPC part {name}")))
@@ -420,9 +425,8 @@ impl PackageData {
         for rel_uri in self.part_names() {
             let Some(source) = rels_source(&rel_uri) else { continue };
             if rel_uri.eq_ignore_ascii_case(&own_rels) { continue; }
-            let inbound: Vec<_> = self.rels(&source, |_| true)?.into_iter()
-                .filter(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&name))).map(|r| r.node_id)
-                .collect();
+            let inbound: Vec<_> = self.rels(&source, |_| true)?.into_iter().filter(|r| r.target_uri.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&name)))
+                .map(|r| r.node_id).collect();
             if !inbound.is_empty() { removals.push((self.metadata(&rel_uri)?, inbound)); }
         }
         for (xml, ids) in removals { xml.edit(|doc| ids.into_iter().try_for_each(|id| doc.remove(id)))?; }
@@ -450,21 +454,13 @@ impl PackageData {
 
     pub fn relationship_part(&mut self, source_uri: &str, relationship_id: &str) -> Result<Option<String>> {
         let rel = self.relationship(source_uri, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
-        if rel.mode == "External" { return Ok(None); }
-        self.relationship_target(source_uri, &rel.target).map(Some)
-    }
-
-    // Resolve an already-read internal relationship.
-    pub fn relationship_target(&self, source_uri: &str, target: &str) -> Result<String> {
-        let source = self.relationship_source(source_uri)?;
-        self.existing(&resolve_target(&source, target)?)
+        rel.target_uri.map(|t| self.existing(&t)).transpose()
     }
 
     pub fn relationship_id(&mut self, source_uri: &str, target_uri: &str) -> Result<String> {
         let source = self.relationship_source(source_uri)?;
         let target = self.existing(target_uri)?;
-        let rel = self.rels(&source, |_| true)?.into_iter()
-            .find(|r| r.mode == "Internal" && resolve_target(&source, &r.target).is_ok_and(|p| p.eq_ignore_ascii_case(&target)));
+        let rel = self.rels(&source, |_| true)?.into_iter().find(|r| r.target_uri.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&target)));
         rel.map(|r| r.id).ok_or_else(|| Error::Missing("No relationship to that part in this scope".into()))
     }
 
@@ -477,26 +473,26 @@ impl PackageData {
             || target.chars().any(|c| c.is_whitespace() || !xml_char(c)) { return Err(invalid("Invalid relationship type or target")); }
         if source == "/" && is_office_document(relationship_type) { return Err(invalid("The DOCX already has its officeDocument relationship")); }
         if target_mode == "Internal" { self.existing(&resolve_target(&source, target)?)?; }
-        let rels = self.rels(&source, |_| true)?;
-        let used: HashSet<_> = rels.iter().map(|r| r.id.as_str()).collect();
-        let id = relationship_id.map(str::to_string).unwrap_or_else(|| (1..).map(|n| format!("rId{n}")).find(|id| !used.contains(id.as_str())).unwrap());
+        let used: HashSet<_> = self.rels(&source, |_| true)?.into_iter().map(|r| r.id).collect();
+        let id = relationship_id.map(str::to_string).unwrap_or_else(|| (1..).map(|n| format!("rId{n}")).find(|id| !used.contains(id)).unwrap());
         check_local(&id)?;
-        if used.contains(id.as_str()) { return Err(invalid("Relationship Id already exists in this scope")); }
+        if used.contains(&id) { return Err(invalid("Relationship Id already exists in this scope")); }
         let uri = rels_uri(&source)?;
         if self.existing(&uri).is_err() {
             if self.occupied(&uri) { return Err(invalid("OPC part already exists")); }
             self.set_type(&uri, REL_CT)?;
             self.put(&uri, format!(r#"<Relationships xmlns="{REL_NS}"/>"#).into_bytes());
         }
-        let attributes = [("Id", id.as_str()), ("Type", relationship_type), ("Target", target), ("TargetMode", target_mode)];
-        self.metadata(&uri)?.edit(|doc| append_record(doc, "Relationship", &attributes))?;
+        self.metadata(&uri)?
+            .edit(|doc| append_record(doc, "Relationship", &[("Id", &id), ("Type", relationship_type), ("Target", target), ("TargetMode", target_mode)]))?;
         Ok(id)
     }
 
     pub fn remove_relationship(&mut self, source_uri: &str, relationship_id: &str) -> Result<()> {
-        let rel = self.relationship(source_uri, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
-        if source_uri == "/" && is_office_document(&rel.kind) { return Err(invalid("The main officeDocument relationship cannot be removed")); }
-        self.metadata(&rels_uri(source_uri)?)?.edit(|doc| doc.remove(rel.node_id))
+        let source = self.relationship_source(source_uri)?;
+        let rel = self.relationship(&source, relationship_id)?.ok_or_else(|| Error::Missing("No such relationship in this scope".into()))?;
+        if source == "/" && is_office_document(&rel.kind) { return Err(invalid("The main officeDocument relationship cannot be removed")); }
+        self.metadata(&rels_uri(&source)?)?.edit(|doc| doc.remove(rel.node_id))
     }
 
     /// Write a temporary file beside `path`, then put it in place.
@@ -556,10 +552,10 @@ impl Package {
         let result = PyList::empty(py);
         for rel in self.lock()?.relationships(source_uri)? {
             let item = PyDict::new(py);
+            item.set_item("target_mode", rel.mode())?;
             item.set_item("id", rel.id)?;
             item.set_item("type", rel.kind)?;
             item.set_item("target", rel.target)?;
-            item.set_item("target_mode", rel.mode)?;
             result.append(item)?;
         }
         Ok(result)
@@ -567,7 +563,6 @@ impl Package {
     pub fn relationship_part(&self, source_uri: &str, relationship_id: &str) -> Result<Option<String>> {
         self.lock()?.relationship_part(source_uri, relationship_id)
     }
-    pub fn relationship_target(&self, source_uri: &str, target: &str) -> Result<String> { self.lock()?.relationship_target(source_uri, target) }
     /// Add an internal or external relationship from `source_uri` to `target` and return its ID.
     #[pyo3(signature = (source_uri, relationship_type, target, target_mode="Internal", relationship_id=None))]
     pub fn add_relationship(

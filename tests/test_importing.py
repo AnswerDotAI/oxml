@@ -172,3 +172,15 @@ def test_import_is_reproducible():
         import_content(source, list(source.main.xml.elements(w.Paragraph)), destination, body(destination))
         return parts(destination)
     assert copied() == copied() == copied()
+
+
+def test_multipart_bookmark_scoping_whitespace_ids_and_cnvpr_drawing_floor():
+    src, dst = Document.new(), Document.new()
+    hdr = src.add_part('HeaderPart').xml.root
+    p1 = body(src)(e.p(e.bookmarkStart(id=' 7 ', name='Same'), e.r(e.t('a')), e.bookmarkEnd(id=' 7 '), e.hyperlink(e.r(e.t('go')), anchor='Same')))
+    p2 = hdr(e.p(e.bookmarkStart(id='1', name='Same'), e.r(e.t('b')), e.bookmarkEnd(id='1')))
+    p3 = hdr(e.p(e.hyperlink(e.r(e.t('bad')), anchor='Same')))
+    assert len(import_content(src, [p1, p2], dst, body(dst))) == 2
+    with pytest.raises(NotImplementedError, match='outside the imported content'): import_content(src, [p1, p3], dst, body(dst))
+    body(dst)(e.p(e.r(e.drawing(E('pic').cNvPr(id='50', name='existing')))))
+    assert int(xml(dst.main.add_image(b'x', width=100, height=100, content_type='image/png')).find(f'.//{WP}docPr').get('id')) > 50

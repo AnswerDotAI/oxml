@@ -113,7 +113,7 @@ class Document:
         "Set a custom XML datastore by GUID, retaining other stores and existing properties."
         pkg, main, item_id = self.package, self.package.main_part, item_id.upper()
         def _targets(src, rel_type):
-            return [pkg.relationship_target(src, r['target']) for r in pkg.relationships(src)
+            return [pkg.relationship_part(src, r['id']) for r in pkg.relationships(src)
                 if r['target_mode'] == 'Internal' and _canonical_rel(r['type']) == rel_type]
         for item in _targets(main, _CUSTOM_XML_REL):
             for props in _targets(item, _CUSTOM_XML_PROPS_REL):

@@ -1,7 +1,7 @@
 //! Imported part declarations: discovery, creation, stories and package validation.
 use crate::error::{invalid, unique, unsupported, Result};
 use crate::package::{Package, PackageData, Part, Relationship};
-use crate::schema::{analyze_tree, arr, available, check_target, expanded, namespace, prefix_of, rank, reference_parts, s, schema, Report};
+use crate::schema::{analyze_tree, arr, available, expanded, namespace, prefix_of, rank, reference_parts, s, schema, target_rank, version_name, Report};
 use crate::text;
 use crate::xml::{Document, Element, Xml};
 use pyo3::prelude::*;
@@ -57,8 +57,8 @@ fn related_part(package: &mut PackageData, source: &str, name: &str, root: Resul
     if relation.is_none() && !create { return Ok(None); }
     let root = root?;
     let uri = match relation {
-        Some(relation) if relation.mode != "Internal" => return Err(invalid(format!("{name} must be an internal part"))),
-        Some(relation) => package.relationship_target(source, &relation.target)?, None => create_part(package, source, info, root)?
+        Some(r) => package.existing(r.target_uri.as_deref().ok_or_else(|| invalid(format!("{name} must be an internal part")))?)?,
+        None => create_part(package, source, info, root)?,
     };
     let xml = package.load_xml(&uri)?;
     let expected = { let doc = xml.read()?; doc.element(doc.root)?.name.expanded() == root };
@@ -79,7 +79,7 @@ struct RelatedPart { relationship: Relationship, uri: Option<String>, unresolved
 impl RelatedPart {
     fn value(&self) -> Value {
         let r = &self.relationship;
-        json!({"id":r.id,"type":r.kind,"target":r.target,"target_mode":r.mode,"part_uri":self.uri,"part_name":self.name})
+        json!({"id":r.id,"type":r.kind,"target":r.target,"target_mode":r.mode(),"part_uri":self.uri,"part_name":self.name})
     }
 }
 /// A reachable part, with why its relationships are `unreadable` if they are.
@@ -103,8 +103,8 @@ fn related_parts(package: &mut PackageData) -> Vec<Entry> {
             relationship.kind = relationship.canonical_kind().into_owned();
             let mut name = rules(name).get(relationship.kind.as_str()).and_then(|(_, info)| info["Name"].as_str());
             let (mut uri, mut unresolved) = (None, None);
-            if relationship.mode != "External" {
-                match package.relationship_target(&entry.uri, &relationship.target) {
+            if let Some(target_uri) = &relationship.target_uri {
+                match package.existing(target_uri) {
                     Ok(target) => {
                         if target == package.main_part() { name = Some("MainDocumentPart"); }
                         if name.is_none() { if let Ok(content_type) = package.content_type(&target) { name = guess_part(&relationship.kind, &content_type); } }
@@ -168,11 +168,11 @@ fn dependency<'a>(entries: &'a [Entry], mut uri: &'a str, path: &str) -> Option<
     Some(uri)
 }
 
-struct Validation<'a> { target: &'a str, report: Report, incomplete: Vec<Value>, invalid_parts: HashSet<String> }
-impl Validation<'_> {
+struct Validation { target: u8, report: Report, incomplete: Vec<Value>, invalid_parts: HashSet<String> }
+impl Validation {
     fn issue(&mut self, entry: &Entry, rule: &str, expected: impl Into<Value>, actual: impl Into<Value>) {
-        self.report.issues.push(json!({"rule_id":rule,"category":"package","severity":"error","node":null,"part_uri":entry.uri,"target":self.target,
-            "expected":expected.into(),"actual":actual.into(),"rule_provenance":{"path":format!("data/parts/{}.json", entry.name.unwrap_or("None"))}}));
+        self.report.issues.push(json!({"rule_id":rule,"category":"package","severity":"error","node":null,"part_uri":entry.uri,"target":version_name(self.target),
+        "expected":expected.into(),"actual":actual.into(),"rule_provenance":{"path":format!("data/parts/{}.json", entry.name.unwrap_or("None"))}}));
     }
     fn gap(&mut self, entry: &Entry, kind: &str) { self.report.gaps.insert(format!("{kind}:{}", entry.uri)); }
     fn unread(&mut self, entry: &Entry, rule: &str, detail: Value) {
@@ -194,7 +194,7 @@ impl Validation<'_> {
             let actual = package.content_type(uri);
             let rule_info = rules.get(kind);
             if rule_info.is_none() {
-                let known = part_index().known_kinds.get(kind).is_some_and(|&min| Some(min) <= rank(self.target));
+                let known = part_index().known_kinds.get(kind).is_some_and(|&min| min <= self.target);
                 if let Some(name) = entry.name.filter(|_| known) {
                     self.issue(entry, "part-not-allowed", format!("a permitted {name} relationship"), rel.value());
                 }
@@ -246,9 +246,8 @@ impl Validation<'_> {
 }
 
 pub fn validate(package: &mut PackageData, target: &str) -> Result<Value> {
-    check_target(target)?;
     let entries = related_parts(package);
-    let mut validation = Validation { target, report: Report::default(), incomplete: Vec::new(), invalid_parts: HashSet::new() };
+    let mut validation = Validation { target: target_rank(target)?, report: Report::default(), incomplete: Vec::new(), invalid_parts: HashSet::new() };
     for entry in &entries { validation.check_relationships(package, entry); }
     let mut parts = Vec::new();
     for entry in &entries { if let Some(xml) = validation.load(package, entry)? { parts.push((entry, xml)); } }
