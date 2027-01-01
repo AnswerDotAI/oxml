@@ -1,5 +1,5 @@
 //! Word text projections and edits over the native XML tree. Offsets count Unicode code points.
-use crate::{error::{invalid, unsupported, Error, Result}, xml::{self, Document, Element, NodeKind, Xml}};
+use crate::{error::{invalid, unsupported, Error, Result}, revisions, xml::{self, Document, Element, NodeKind, Xml}};
 use pyo3::prelude::*;
 
 pub const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -10,6 +10,7 @@ pub(crate) const HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocu
 pub const OPAQUE: &str = "\u{fffc}";
 pub fn name(doc: &Document, id: usize) -> Option<&str> { doc.node(id).ok()?.element().filter(|e| e.name.uri == W).map(|e| e.name.local.as_str()) }
 pub fn container(name: &str) -> bool { matches!(name, "document" | "body" | "hdr" | "ftr" | "footnote" | "endnote" | "comment" | "tbl" | "tr" | "tc") }
+pub(crate) fn block_marker(name: &str) -> bool { matches!(name, "bookmarkStart" | "bookmarkEnd" | "commentRangeStart" | "commentRangeEnd" | "proofErr") }
 pub(crate) fn marker(name: &str) -> bool {
     matches!(
         name, "bookmarkStart" | "bookmarkEnd" | "commentRangeStart" | "commentRangeEnd" | "annotationRef" | "commentReference" | "footnoteRef" | "endnoteRef"
@@ -24,31 +25,14 @@ pub fn unique_child(doc: &Document, parent: usize, local: &str) -> Result<Option
 pub fn inside(doc: &Document, root: usize, id: usize) -> Result<()> {
     if doc.ancestors(id)?.any(|n| n == root) { Ok(()) } else { Err(invalid("Target is outside this story")) }
 }
-pub fn revision_name(doc: &Document, id: usize) -> Option<&str> {
-    let e = doc.node(id).ok()?.element()?;
-    let local = e.name.local.as_str();
-    let known = if e.name.uri == W {
-        matches!(
-            local, "ins" | "del" | "delText" | "delInstrText" | "cellIns" | "cellDel" | "cellMerge" | "numberingChange" | "pPrChange" | "rPrChange"
-                | "sectPrChange" | "tblGridChange" | "tblPrChange" | "tblPrExChange" | "tcPrChange" | "trPrChange" | "moveFrom" | "moveTo"
-                | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd" | "customXmlInsRangeStart" | "customXmlInsRangeEnd"
-                | "customXmlDelRangeStart" | "customXmlDelRangeEnd" | "customXmlMoveFromRangeStart" | "customXmlMoveFromRangeEnd" | "customXmlMoveToRangeStart"
-                | "customXmlMoveToRangeEnd"
-        )
-    } else {
-        e.name.uri == W14 && matches!(
-            local, "conflictIns" | "conflictDel" | "customXmlConflictInsRangeStart" | "customXmlConflictInsRangeEnd" | "customXmlConflictDelRangeStart"
-                | "customXmlConflictDelRangeEnd"
-        )
-    };
-    known.then_some(local)
-}
-pub fn boundary_paragraph(doc: &Document, id: usize) -> Option<usize> {
-    if !matches!(name(doc, id), Some("ins" | "del")) { return None; }
-    let run = doc.node(id).ok()?.parent?;
-    let properties = doc.node(run).ok()?.parent?;
-    let paragraph = doc.node(properties).ok()?.parent?;
-    (name(doc, run) == Some("rPr") && name(doc, properties) == Some("pPr") && name(doc, paragraph) == Some("p")).then_some(paragraph)
+fn check_ppr_revisions(doc: &Document, properties: usize, boundaries: bool, history: bool, message: &str) -> Result<()> {
+    for element in doc.descendants(properties)? {
+        if !revisions::is_revision(doc, element) { continue; }
+        let allowed = if revisions::boundary_paragraph(doc, element).is_some() { boundaries }
+        else { history && name(doc, element).is_some_and(|n| n.ends_with("Change")) };
+        if !allowed { return Err(unsupported(message)); }
+    }
+    Ok(())
 }
 pub fn context(doc: &Document, id: usize) -> Result<()> {
     for id in doc.ancestors(id)? {
@@ -56,14 +40,11 @@ pub fn context(doc: &Document, id: usize) -> Result<()> {
         if !container(local) && !matches!(local, "p" | "footnotes" | "endnotes" | "comments") {
             return Err(unsupported("Editing inside fields, content controls or other opaque containers is unsupported"));
         }
-        let properties = match local { "p" => "pPr", "tr" => "trPr", "tc" => "tcPr", "tbl" => "tblPr", _ => "" };
-        for &properties in doc.node(id)?.children.iter().filter(|&&id| name(doc, id) == Some(properties)) {
-            for element in doc.descendants(properties)? {
-                if let Some(revision) = revision_name(doc, element) {
-                    if local == "p" && (matches!(revision, "pPrChange" | "rPrChange") || boundary_paragraph(doc, element).is_some()) { continue; }
-                    return Err(unsupported("Paragraph or table revision context is unsupported"));
-                }
-            }
+        let props: &[&str] = match local { "p" => &["pPr"], "tr" => &["trPr", "tblPrEx"], "tc" => &["tcPr"], "tbl" => &["tblPr", "tblGrid"], _ => &[] };
+        for properties in doc.element_children(id)?.filter(|&c| name(doc, c).is_some_and(|n| props.contains(&n))) {
+            if local == "p" {
+                check_ppr_revisions(doc, properties, true, true, "Paragraph or table revision context is unsupported")?;
+            } else if revisions::contains(doc, properties)? { return Err(unsupported("Paragraph or table revision context is unsupported")); }
         }
     }
     Ok(())
@@ -76,7 +57,7 @@ pub fn unsafe_content(doc: &Document, id: usize) -> bool {
     }
 }
 /// Static projection of a run child, or `None` for `<w:t>`/`<w:delText>` whose text is read from the node.
-fn static_token(doc: &Document, id: usize) -> Result<Option<&'static str>> {
+pub(crate) fn static_token(doc: &Document, id: usize) -> Result<Option<&'static str>> {
     let node = doc.node(id)?;
     let Some(e) = node.element() else { return Ok(Some(if matches!(&node.kind, NodeKind::Text(s) if !s.trim().is_empty()) { OPAQUE } else { "" })); };
     Ok(match name(doc, id) {
@@ -85,7 +66,6 @@ fn static_token(doc: &Document, id: usize) -> Result<Option<&'static str>> {
         Some("br" | "cr") if e.attribute(W, "type").unwrap_or("textWrapping") == "textWrapping" => Some("\u{b}"), _ => Some(OPAQUE)
     })
 }
-pub(crate) fn is_opaque_run_item(doc: &Document, id: usize) -> Result<bool> { Ok(static_token(doc, id)? == Some(OPAQUE)) }
 pub fn token(doc: &Document, id: usize) -> Result<String> { match static_token(doc, id)? { Some(s) => Ok(s.into()), None => doc.text(id) } }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum View { Current, Original }
@@ -107,15 +87,17 @@ pub struct Field {
     pub close: Option<usize>
 }
 #[derive(Default, Debug)]
-pub struct Projection { pub text: String, pub len: usize, pub spans: Vec<Span>, pub barriers: Vec<Barrier>, pub fields: Vec<Field>, open: Vec<Field> }
-impl Projection {
+pub struct Projection { pub text: String, pub len: usize, pub spans: Vec<Span>, pub barriers: Vec<Barrier>, pub fields: Vec<Field> }
+struct Projector<'a, const N: usize> { doc: &'a Document, view: View, out: Projection, open: Vec<Field>, targets: [usize; N], found: [Option<usize>; N] }
+impl<'a, const N: usize> Projector<'a, N> {
+    fn mark(&mut self, id: usize) { for (slot, &target) in self.found.iter_mut().zip(&self.targets) { if target == id { *slot = Some(self.out.len); } } }
     fn push(&mut self, value: &str) {
-        self.text.push_str(value);
-        self.len += value.chars().count();
+        self.out.text.push_str(value);
+        self.out.len += value.chars().count();
     }
-    fn block(&mut self, start: usize, end: usize, revision: bool) { self.barriers.push(Barrier { start, end, revision }); }
+    fn block(&mut self, start: usize, end: usize, revision: bool) { self.out.barriers.push(Barrier { start, end, revision }); }
     fn field_marker(&mut self, run: usize, kind: &str) {
-        let at = self.len;
+        let at = self.out.len;
         match kind {
             "begin" => self.open.push(Field { start: at, end: at, result: (at, at), instruction: String::new(), element: run, separate: None, close: None }),
             "separate" => match self.open.last_mut() {
@@ -130,49 +112,44 @@ impl Projection {
                     field.result.1 = at;
                     // A field without a cached result still occupies one place, so a diff can see it come and go.
                     if field.result.0 == at { self.push(OPAQUE); }
-                    field.end = self.len;
+                    field.end = self.out.len;
                     field.close = Some(run);
-                    self.fields.push(field);
+                    self.out.fields.push(field);
                 }
                 None => self.block(at, at, false),
             },
             _ => self.block(at, at, false),
         }
     }
-}
-/// Projects a paragraph's nodes in order, noting where it reaches each node in `seek`.
-struct Projector<'a> { doc: &'a Document, view: View, seek: &'a [usize], found: [Option<usize>; 2], out: Projection }
-impl Projector<'_> {
-    fn reach(&mut self, id: usize) { for (i, &target) in self.seek.iter().enumerate() { if target == id { self.found[i] = Some(self.out.len); } } }
     fn children(&mut self, parent: usize, visible: bool) -> Result<()> { self.doc.node(parent)?.children.iter().try_for_each(|&id| self.node(id, visible)) }
     fn node(&mut self, id: usize, visible: bool) -> Result<()> {
-        self.reach(id);
+        self.mark(id);
         let (doc, start) = (self.doc, self.out.len);
         let node = doc.node(id)?;
         match name(doc, id) {
             Some("r") => {
-                for &item in &node.children { self.reach(item); if visible { self.run_item(id, item)?; } }
-                if visible && history(doc, id) { self.out.block(start, self.out.len, true); }
+                for &item in &node.children { self.mark(item); if visible { self.run_item(id, item)?; } }
+                if visible && history(doc, id) { self.block(start, self.out.len, true); }
             }
             Some(local @ ("ins" | "del" | "hyperlink")) => {
                 self.children(id, visible && self.view.includes(local))?;
-                self.out.block(start, self.out.len, true);
+                self.block(start, self.out.len, true);
             }
             Some("fldSimple") => {
                 self.children(id, visible)?;
                 if visible {
                     let result = (start, self.out.len);
-                    if result.0 == result.1 { self.out.push(OPAQUE); }
+                    if result.0 == result.1 { self.push(OPAQUE); }
                     let instruction = doc.attribute(id, W, "instr").unwrap_or("").into();
                     self.out.fields.push(Field { start, end: self.out.len, result, instruction, element: id, separate: None, close: None });
                 }
             }
-            Some("bookmarkStart" | "bookmarkEnd" | "commentRangeStart" | "commentRangeEnd" | "pPr" | "proofErr") => (),
+            Some(n) if block_marker(n) || n == "pPr" => (),
             _ if visible => {
-                if matches!(node.kind, NodeKind::Comment(_) | NodeKind::Pi { .. }) { self.out.block(start, start, false); }
+                if matches!(node.kind, NodeKind::Comment(_) | NodeKind::Pi { .. }) { self.block(start, start, false); }
                 if node.element().is_some() || matches!(&node.kind, NodeKind::Text(s) if !s.trim().is_empty()) {
-                    self.out.block(start, start + 1, false);
-                    self.out.push(OPAQUE);
+                    self.block(start, start + 1, false);
+                    self.push(OPAQUE);
                 }
             }
             _ => (),
@@ -180,45 +157,49 @@ impl Projector<'_> {
         Ok(())
     }
     fn run_item(&mut self, run: usize, item: usize) -> Result<()> {
-        let (doc, out) = (self.doc, &mut self.out);
-        let (local, at) = (name(doc, item), out.len);
+        let (doc, at) = (self.doc, self.out.len);
+        let local = name(doc, item);
         match static_token(doc, item)? {
             None => {
-                let value = doc.text(item)?;
-                if !doc.only_text(item)? { out.block(at, at + value.chars().count().max(1), false); }
-                out.push(&value);
+                let mut only_text = true;
+                for &child in &doc.node(item)?.children { if let NodeKind::Text(s) = &doc.live(child).kind { self.push(s); } else { only_text = false; } }
+                if !only_text { self.block(at, at + (self.out.len - at).max(1), false); }
             }
             Some(value) => {
-                if value == OPAQUE { out.block(at, at + 1, false); }
+                if value == OPAQUE { self.block(at, at + 1, false); }
                 if matches!(doc.node(item)?.kind, NodeKind::Comment(_) | NodeKind::Pi { .. })
-                    || matches!(local, Some("annotationRef" | "footnoteRef" | "endnoteRef")) { out.block(at, at, false); }
+                    || matches!(local, Some("annotationRef" | "footnoteRef" | "endnoteRef")) { self.block(at, at, false); }
                 match local {
-                    Some("fldChar") => out.field_marker(run, doc.attribute(item, W, "fldCharType").unwrap_or("")),
-                    Some("instrText" | "delInstrText") => { if let Some(field) = out.open.last_mut() { field.instruction.push_str(&doc.text(item)?); } } _ => ()
+                    Some("fldChar") => self.field_marker(run, doc.attribute(item, W, "fldCharType").unwrap_or("")),
+                    Some("instrText" | "delInstrText") => { if let Some(field) = self.open.last_mut() { field.instruction.push_str(&doc.text(item)?); } }
+                    _ => (),
                 }
-                out.push(value);
+                self.push(value);
             }
         }
         Ok(())
     }
 }
-/// The projection of `element`'s content, and the position of each node in `seek` within it.
-fn project(doc: &Document, element: usize, view: View, seek: &[usize]) -> Result<(Projection, [Option<usize>; 2])> {
-    let mut projector = Projector { doc, view, seek, found: [None; 2], out: Projection::default() };
+
+fn paragraph_seeking<const N: usize>(doc: &Document, element: usize, view: View, targets: [usize; N]) -> Result<(Projection, [Option<usize>; N])> {
+    let mut projector = Projector { doc, view, out: Projection::default(), open: Vec::new(), targets, found: [None; N] };
     for &id in &doc.node(element)?.children {
         let start = projector.out.len;
         projector.node(id, true)?;
-        projector.out.spans.push(Span { element: doc.node(id)?.element().map(|_| id), start, end: projector.out.len });
+        projector.out.spans.push(Span { element: doc.live(id).element().map(|_| id), start, end: projector.out.len });
     }
-    let mut result = projector.out;
     // A field left open here continues in a later paragraph, so its tail stays opaque.
-    for field in std::mem::take(&mut result.open) { result.block(field.start, result.len, false); }
-    Ok((result, projector.found))
+    for field in projector.open { projector.out.barriers.push(Barrier { start: field.start, end: projector.out.len, revision: false }); }
+    Ok((projector.out, projector.found))
 }
-pub fn paragraph(doc: &Document, element: usize, view: View) -> Result<Projection> { Ok(project(doc, element, view, &[])?.0) }
+pub fn paragraph(doc: &Document, element: usize, view: View) -> Result<Projection> { Ok(paragraph_seeking(doc, element, view, [])?.0) }
 pub fn marks(doc: &Document, paragraph: usize) -> Vec<usize> {
     child(doc, paragraph, "pPr").and_then(|p| child(doc, p, "rPr"))
         .map(|p| doc.live(p).children.iter().copied().filter(|&id| matches!(name(doc, id), Some("ins" | "del"))).collect()).unwrap_or_default()
+}
+fn hidden_break(doc: &Document, paragraph: usize, view: View) -> bool {
+    let m = marks(doc, paragraph);
+    m.len() == 1 && !view.includes(name(doc, m[0]).unwrap())
 }
 pub fn adjacent(doc: &Document, first: usize, second: usize) -> Result<bool> {
     let parent = doc.node(first)?.parent;
@@ -227,58 +208,64 @@ pub fn adjacent(doc: &Document, first: usize, second: usize) -> Result<bool> {
     Ok(children.find(|&id| id == first).is_some() && children.next() == Some(second))
 }
 #[derive(Debug)]
-pub struct Row { pub paragraph: Option<usize>, pub position: usize, pub projection: Projection }
-fn paragraphs_seeking(doc: &Document, root: usize, view: View, seek: &[usize]) -> Result<(Vec<Row>, [Option<usize>; 2])> {
-    fn walk(doc: &Document, id: usize, adjacent: bool, out: &mut Vec<(Option<usize>, bool)>) -> Result<()> {
-        if name(doc, id) == Some("p") { out.push((Some(id), adjacent)); return Ok(()); }
-        let mut previous = None;
-        for &id in &doc.node(id)?.children {
-            if doc.node(id)?.element().is_none() { continue; }
-            let local = name(doc, id);
-            if local.is_some_and(|n| container(n) || n == "p") {
-                walk(doc, id, local == Some("p") && previous == Some("p"), out)?;
-            } else if !matches!(local, Some("pPr" | "tblPr" | "tblGrid" | "trPr" | "tcPr" | "sectPr")) { out.push((None, false)); }
-            previous = local;
+pub struct Row { pub paragraph: Option<usize>, pub position: usize, pub projection: Projection, pub separated: bool }
+
+fn paragraphs_seeking<const N: usize>(doc: &Document, root: usize, view: View, targets: [usize; N]) -> Result<(Vec<Row>, [Option<usize>; N])> {
+    enum Item { Paragraph(usize, bool), Marker(usize), Opaque }
+    fn walk(doc: &Document, id: usize, view: View, out: &mut Vec<Item>) -> Result<()> {
+        if name(doc, id) == Some("p") { out.push(Item::Paragraph(id, false)); return Ok(()); }
+        let mut prev_p = None;
+        for child in doc.element_children(id)? {
+            match name(doc, child) {
+                Some("p") => {
+                    out.push(Item::Paragraph(child, prev_p.is_some_and(|p| hidden_break(doc, p, view))));
+                    prev_p = Some(child);
+                }
+                Some(n) if container(n) => {
+                    prev_p = None;
+                    walk(doc, child, view, out)?;
+                }
+                Some(n) if block_marker(n) => out.push(Item::Marker(child)),
+                Some("tblPr" | "tblGrid" | "trPr" | "tblPrEx" | "tcPr" | "sectPr" | "background") => prev_p = None,
+                _ => {
+                    prev_p = None;
+                    out.push(Item::Opaque);
+                }
+            }
         }
         Ok(())
     }
-    let mut physical = Vec::new();
-    walk(doc, root, false, &mut physical)?;
-    let mut result: Vec<Row> = Vec::new();
-    let mut found = [None; 2];
-    let mut position = 0;
-    for (id, adjacent) in physical {
-        if let Some(previous) = result.last() {
-            let marks = previous.paragraph.map(|p| marks(doc, p)).unwrap_or_default();
-            let hidden = adjacent && marks.len() == 1 && !view.includes(name(doc, marks[0]).unwrap());
-            if !hidden { position += 1; }
-        }
-        let (projection, hits) = match id {
-            Some(id) => project(doc, id, view, seek)?,
-            None => {
-                let mut projection = Projection::default();
-                projection.push(OPAQUE);
-                projection.block(0, 1, false);
-                (projection, [None; 2])
+    let mut items = Vec::new();
+    walk(doc, root, view, &mut items)?;
+    let (mut rows, mut found, mut position) = (Vec::<Row>::new(), [None; N], 0);
+    for item in items {
+        if let Item::Marker(id) = item { for (slot, &target) in found.iter_mut().zip(&targets) { if target == id { *slot = Some(position); } } continue; }
+        let (paragraph, hidden) = match item { Item::Paragraph(id, hidden) => (Some(id), hidden), _ => (None, false) };
+        let separated = !rows.is_empty() && !hidden;
+        if separated { position += 1; }
+        let projection = match paragraph {
+            Some(id) => {
+                let (proj, hits) = paragraph_seeking(doc, id, view, targets)?;
+                for (slot, hit) in found.iter_mut().zip(hits) { if let Some(offset) = hit { *slot = Some(position + offset); } }
+                proj
             }
+            None => Projection { text: OPAQUE.into(), len: 1, ..Projection::default() },
         };
-        for (slot, hit) in found.iter_mut().zip(hits) { if let Some(offset) = hit { *slot = Some(position + offset); } }
         let len = projection.len;
-        result.push(Row { paragraph: id, position, projection });
+        rows.push(Row { paragraph, position, projection, separated });
         position += len;
     }
-    Ok((result, found))
+    Ok((rows, found))
 }
-pub fn paragraphs(doc: &Document, root: usize, view: View) -> Result<Vec<Row>> { Ok(paragraphs_seeking(doc, root, view, &[])?.0) }
-fn projected_text(rows: &[Row]) -> String {
-    let mut result = String::new();
-    let mut end = 0;
+
+pub fn paragraphs(doc: &Document, root: usize, view: View) -> Result<Vec<Row>> { Ok(paragraphs_seeking(doc, root, view, [])?.0) }
+pub fn projected_text(rows: &[Row]) -> String {
+    let mut text = String::new();
     for row in rows {
-        for _ in end..row.position { result.push('\n'); }
-        result.push_str(&row.projection.text);
-        end = row.position + row.projection.len;
+        if row.separated { text.push('\n'); }
+        text.push_str(&row.projection.text);
     }
-    result
+    text
 }
 fn slice(value: &str, start: usize, end: usize) -> String { value.chars().skip(start).take(end - start).collect() }
 
@@ -469,20 +456,17 @@ pub fn isolate(doc: &mut Document, selection: Selection, extract_references: boo
     Ok(Isolated { paragraph: p, runs, index, stop })
 }
 pub fn check_paragraph(doc: &Document, id: usize, boundaries: bool, history: bool) -> Result<()> {
-    if name(doc, id) != Some("p") || doc.node(id)?.parent.is_none() { return Err(invalid("Expected a paragraph in a Word container")); }
-    if !matches!(name(doc, doc.node(id)?.parent.unwrap()), Some("body" | "hdr" | "ftr" | "tc" | "footnote" | "endnote" | "comment")) {
+    let Some(parent) = (name(doc, id) == Some("p")).then(|| doc.node(id).ok()?.parent).flatten() else {
+        return Err(invalid("Expected a paragraph in a Word container"));
+    };
+    if !matches!(name(doc, parent), Some("body" | "hdr" | "ftr" | "tc" | "footnote" | "endnote" | "comment")) {
         return Err(unsupported("Paragraph edits require one ordinary immediate container"));
     }
-    context(doc, id)?;
+    context(doc, parent)?;
     if let Some(properties) = unique_child(doc, id, "pPr")? {
         unique_child(doc, properties, "rPr")?;
-        for element in doc.descendants(properties)? {
-            if name(doc, element) == Some("sectPr") { return Err(unsupported("Editing section-break paragraphs is unsupported")); }
-            if revision_name(doc, element).is_some() && !(boundaries && boundary_paragraph(doc, element).is_some())
-                && !(history && matches!(name(doc, element), Some("pPrChange" | "rPrChange"))) {
-                    return Err(unsupported("Paragraph edits cannot discard existing property/boundary revisions"));
-                }
-        }
+        if doc.descendants(properties)?.any(|e| name(doc, e) == Some("sectPr")) { return Err(unsupported("Editing section-break paragraphs is unsupported")); }
+        check_ppr_revisions(doc, properties, boundaries, history, "Paragraph edits cannot discard existing property/boundary revisions")?;
     }
     if marks(doc, id).len() > 1 { return Err(unsupported("Conflicting paragraph-boundary revisions are unsupported")); }
     Ok(())
@@ -545,25 +529,27 @@ pub fn span_parts(doc: &Document, rows: &[Row], start: usize, end: usize) -> Res
     }
     Ok(result)
 }
-/// The selections a replacement of `start..end` cuts, one per paragraph, and whether it spans paragraphs.
-pub fn prepare_parts(doc: &Document, root: usize, start: usize, end: usize, breaks: bool) -> Result<(Vec<Selection>, bool)> {
+/// The selections a replacement of `start..end` cuts, one per paragraph.
+pub fn prepare_parts(doc: &Document, root: usize, start: usize, end: usize, breaks: bool) -> Result<Vec<Selection>> {
     let rows = paragraphs(doc, root, View::Current)?;
     let length = rows.last().map(|r| r.position + r.projection.len).unwrap_or(0);
     if start > end || end > length { return Err(invalid("Range positions are outside the story")); }
     let single = rows.iter().find(|r| r.paragraph.is_some() && r.position <= start && end <= r.position + r.projection.len);
-    let multiline = breaks || single.is_none();
-    let parts = if multiline { span_parts(doc, &rows, start, end)? } else {
-        let row = single.unwrap();
-        vec![preflight(doc, row.paragraph.unwrap(), &row.projection, start - row.position, end - row.position, false, false)?]
-    };
-    Ok((parts, multiline))
+    if breaks || single.is_none() { return span_parts(doc, &rows, start, end); }
+    let row = single.unwrap();
+    Ok(vec![preflight(doc, row.paragraph.unwrap(), &row.projection, start - row.position, end - row.position, false, false)?])
 }
-pub fn prepare_replacement(doc: &Document, root: usize, start: usize, end: usize, text: &str) -> Result<(Vec<Selection>, Vec<Vec<Document>>, bool)> {
-    if text.contains('\r') { return Err(invalid("Use \\n for paragraph boundaries")); }
-    let (parts, multiline) = prepare_parts(doc, root, start, end, text.contains('\n'))?;
-    let chunks = text.split('\n').map(|chunk| if chunk.is_empty() { Ok(Vec::new()) } else { run_text(doc, parts[0].template, chunk).map(|run| vec![run]) })
-        .collect::<Result<_>>()?;
-    Ok((parts, chunks, multiline))
+pub struct Replacement { pub parts: Vec<Selection>, pub chunks: Vec<Vec<Document>> }
+impl Replacement {
+    pub fn is_multiline(&self) -> bool { self.parts.len() > 1 || self.chunks.len() > 1 }
+    pub fn is_empty(&self) -> bool { !self.is_multiline() && self.parts[0].start == self.parts[0].end && self.chunks[0].is_empty() }
+    pub fn from_text(doc: &Document, root: usize, start: usize, end: usize, text: &str) -> Result<Self> {
+        if text.contains('\r') { return Err(invalid("Use \\n for paragraph boundaries")); }
+        let parts = prepare_parts(doc, root, start, end, text.contains('\n'))?;
+        let chunks = text.split('\n').map(|chunk| if chunk.is_empty() { Ok(Vec::new()) } else { run_text(doc, parts[0].template, chunk).map(|run| vec![run]) })
+            .collect::<Result<_>>()?;
+        Ok(Self { parts, chunks })
+    }
 }
 
 #[pyclass(name = "NativeStory", module = "oxml._core", from_py_object)]
@@ -595,17 +581,17 @@ impl Story {
         if !name(&doc, start_id).is_some_and(marker) || !name(&doc, end_id).is_some_and(marker) {
             return Err(invalid("Expected a zero-width Word marker in this story"));
         }
-        let (_, found) = paragraphs_seeking(&doc, self.element, self.view, &[start_id, end_id])?;
-        let (Some(start), Some(end)) = (found[0], found[1]) else { return Err(invalid("Marker is outside the projected story")); };
+        let [Some(start), Some(end)] = paragraphs_seeking(&doc, self.element, self.view, [start_id, end_id])?.1 else {
+            return Err(invalid("Marker is outside the projected story"));
+        };
         if start > end { return Err(invalid("Range positions are outside the story")); }
         Ok(Range { story: self.clone(), start, end, revision: doc.revision() })
     }
     pub fn range(&self, start: usize, end: usize) -> Result<Range> {
         let doc = self.xml.read()?;
-        if start > end { return Err(invalid("Range positions are outside the story")); }
         let rows = paragraphs(&doc, self.element, self.view)?;
         let length = rows.last().map(|r| r.position + r.projection.len).unwrap_or(0);
-        if end > length { return Err(invalid("Range positions are outside the story")); }
+        if start > end || end > length { return Err(invalid("Range positions are outside the story")); }
         Ok(Range { story: self.clone(), start, end, revision: doc.revision() })
     }
     #[pyo3(signature=(literal, start=0))]
@@ -626,7 +612,7 @@ impl Story {
     pub fn position(&self, marker_id: usize) -> Result<usize> {
         let doc = self.xml.read()?;
         if !name(&doc, marker_id).is_some_and(marker) { return Err(invalid("Expected a zero-width Word marker in this story")); }
-        paragraphs_seeking(&doc, self.element, self.view, &[marker_id])?.1[0].ok_or_else(|| invalid("Marker is outside the projected story"))
+        paragraphs_seeking(&doc, self.element, self.view, [marker_id])?.1[0].ok_or_else(|| invalid("Marker is outside the projected story"))
     }
     pub fn check_editable(&self) -> Result<()> { if self.view != View::Current { return Err(unsupported("Original text view is read-only")); } Ok(()) }
     pub fn contains(&self, xml: &Xml, id: usize) -> Result<()> {
@@ -655,39 +641,38 @@ impl Range {
     }
     pub fn editable(&self) -> Result<()> { self.check()?; self.story.check_editable() }
     pub fn selection(&self, doc: &Document, anchor: bool) -> Result<Selection> {
-        for row in paragraphs(doc, self.story.element, self.story.view)? {
-            if row.position <= self.start && self.end <= row.position + row.projection.len {
-                let id = row.paragraph.ok_or_else(|| unsupported("Range contains an opaque story structure"))?;
-                return preflight(doc, id, &row.projection, self.start - row.position, self.end - row.position, anchor, false);
-            }
-        }
-        Err(unsupported("Cross-paragraph replacement is unsupported"))
+        let rows = paragraphs(doc, self.story.element, self.story.view)?;
+        let Some(row) = rows.iter().find(|r| r.position <= self.start && self.end <= r.position + r.projection.len) else {
+            return Err(unsupported("Cross-paragraph replacement is unsupported"));
+        };
+        let id = row.paragraph.ok_or_else(|| unsupported("Range contains an opaque story structure"))?;
+        preflight(doc, id, &row.projection, self.start - row.position, self.end - row.position, anchor, false)
     }
     pub fn replace_native(&self, text: &str) -> Result<Range> {
         self.editable()?;
         let (mut story, mut start) = (self.story.clone(), self.start);
-        let (parts, expressions) = {
+        let plan = {
             let doc = self.story.xml.read()?;
-            let (parts, expressions, multiline) = prepare_replacement(&doc, self.story.element, self.start, self.end, text)?;
-            let first = parts[0].paragraph;
-            if multiline && name(&doc, self.story.element) == Some("p") {
+            let plan = Replacement::from_text(&doc, self.story.element, self.start, self.end, text)?;
+            let first = plan.parts[0].paragraph;
+            if plan.is_multiline() && name(&doc, self.story.element) == Some("p") {
                 story.element = doc.node(first)?.parent.ok_or_else(|| invalid("Paragraph has no parent"))?;
-                start = paragraphs(&doc, story.element, View::Current)?.iter().find(|r| r.paragraph == Some(first)).unwrap().position + parts[0].start;
+                start = paragraphs(&doc, story.element, View::Current)?.iter().find(|r| r.paragraph == Some(first)).unwrap().position + plan.parts[0].start;
             }
-            (parts, expressions)
+            plan
         };
-        if self.start == self.end && text.is_empty() { return Ok(self.clone()); }
+        if plan.is_empty() { return Ok(self.clone()); }
         self.story.xml.edit(|doc| {
-            let isolated = parts.into_iter().map(|part| isolate(doc, part, true)).collect::<Result<Vec<_>>>()?;
+            let isolated = plan.parts.into_iter().map(|part| isolate(doc, part, true)).collect::<Result<Vec<_>>>()?;
             let mut paragraph = isolated[0].paragraph;
             for part in &isolated { for &run in &part.runs { doc.remove(run)?; } }
             let mut index = isolated[0].index;
-            for (i, chunk) in expressions.iter().enumerate() {
+            for (i, chunk) in plan.chunks.iter().enumerate() {
                 for expression in chunk {
                     attach(doc, paragraph, index, expression)?;
                     index += 1;
                 }
-                if i + 1 < expressions.len() {
+                if i + 1 < plan.chunks.len() {
                     (_, paragraph) = split_at(doc, paragraph, index)?;
                     index = content_start(doc, paragraph)?;
                 }
@@ -708,12 +693,11 @@ impl Range {
     fn paragraph_id(&self) -> Result<usize> {
         self.check()?;
         let doc = self.story.xml.read()?;
-        for row in paragraphs(&doc, self.story.element, self.story.view)? {
-            if row.position <= self.start && self.end <= row.position + row.projection.len {
-                return row.paragraph.ok_or_else(|| unsupported("Range contains an opaque story structure"));
-            }
-        }
-        Err(Error::Invalid("Range spans paragraphs".into()))
+        let rows = paragraphs(&doc, self.story.element, self.story.view)?;
+        let Some(row) = rows.iter().find(|r| r.position <= self.start && self.end <= r.position + r.projection.len) else {
+            return Err(Error::Invalid("Range spans paragraphs".into()));
+        };
+        row.paragraph.ok_or_else(|| unsupported("Range contains an opaque story structure"))
     }
     fn replace(&self, py: Python<'_>, text: &str) -> Result<Self> { py.detach(|| self.replace_native(text)) }
     #[pyo3(signature=(root=None, anchor=false))]
@@ -738,9 +722,3 @@ pub fn split(xml: &Xml, paragraph: usize, offset: usize) -> Result<(usize, usize
 pub fn join_pair(xml: &Xml, first: usize, second: usize) -> Result<usize> { xml.edit(|doc| join_paragraphs(doc, first, second)) }
 #[pyfunction]
 pub fn check_context(xml: &Xml, id: usize) -> Result<()> { context(&*xml.read()?, id) }
-#[pyfunction]
-pub fn has_revisions(xml: &Xml, id: usize) -> Result<bool> {
-    let doc = xml.read()?;
-    let found = doc.descendants(id)?.any(|n| revision_name(&doc, n).is_some());
-    Ok(found)
-}

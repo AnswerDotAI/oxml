@@ -139,3 +139,19 @@ def test_creation_inside_revision_marked_cell_is_refused():
     story, original = Story(next(tree.elements(w.Paragraph))), tree.bytes()
     with pytest.raises(NotImplementedError): Revisions(story).replace(story.find('b'), 'x', author='Reviewer', date=DATE)
     assert tree.bytes() == original
+
+
+def test_stale_revision_errors_prooferr_and_mark_namespace_inheritance():
+    tree = Tree(e.p(e.ins(e.proofErr(type='spellStart'), e.r(e.t('teh')), e.proofErr(type='spellEnd'), id='1', author='A')).bytes())
+    rev, = Revisions(Story(tree.root))
+    assert rev.text == 'teh'
+    rev.accept()
+    assert Story(tree.root).text == 'teh'
+    for check in (rev.accept, rev.reject, lambda: rev.is_boundary):
+        with pytest.raises(ReferenceError): check()
+    doc = Document.new()
+    body = next(doc.main.xml.elements(w.Body))
+    doc.main.xml.xml.declare_namespace(body.node_id, 'q', 'urn:opaque')
+    p = body(e.p(e.r(e.t('ab'))))
+    doc.revisions.replace(doc.story.range(1, 1), '\n', author='A', date=DATE)
+    assert b'xmlns=""' not in doc.main.read_bytes() and dict(p.children[0].raw['namespaces'])['q'] == 'urn:opaque'

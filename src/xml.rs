@@ -407,6 +407,11 @@ impl Document {
         self.sequence_mut(Some(parent))?[index..].rotate_right(1);
         Ok(id)
     }
+    pub(crate) fn insert_element(&mut self, parent: usize, index: usize, element: Element) -> Result<usize> {
+        let id = self.insert_kind(parent, index, NodeKind::Element(element))?;
+        self.inherit_namespaces(id);
+        Ok(id)
+    }
     pub(crate) fn import(&mut self, source: &Document, id: usize, parent: Option<usize>) -> Result<usize> {
         let node = source.node(id)?;
         let new = self.add(parent, node.kind.clone())?;

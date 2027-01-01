@@ -165,7 +165,7 @@ class Hyperlink:
             return None if (a := self.anchor) is None else f'#{a}'
         if _canonical_rel(rel['type']) != _HYPERLINK: raise ValueError('Hyperlink ID references a different relationship type')
         if rel['target_mode'] == 'External': return rel['target']
-        base = self.hyperlinks.package.relationship_target(self.hyperlinks._owner(), rel['target'])
+        base = self.hyperlinks.package.relationship_part(self.hyperlinks._owner(), rel['id'])
         _, sep, frag = rel['target'].partition('#')
         return f'{base}#{frag}' if sep else base
     @target.setter

@@ -16,15 +16,17 @@ static SCHEMA: OnceLock<Value> = OnceLock::new();
 pub(crate) fn schema() -> &'static Value { SCHEMA.get_or_init(|| serde_json::from_str(DATA).expect("generated schema JSON")) }
 pub(crate) fn s(v: &Value) -> &str { v.as_str().unwrap_or("") }
 pub(crate) fn arr(v: &Value) -> &[Value] { v.as_array().map(Vec::as_slice).unwrap_or(&[]) }
-pub(crate) fn rank(v: &str) -> Option<u8> { if v.is_empty() { Some(0) } else { VERSIONS.iter().position(|version| *version == v).map(|i| i as u8) } }
-pub(crate) fn available(v: &str, target: &str) -> bool { matches!((rank(v), rank(target)), (Some(a), Some(b)) if a <= b) }
-pub fn check_target(target: &str) -> Result<()> { if VERSIONS.contains(&target) { Ok(()) } else { Err(invalid("unknown validation target")) } }
+pub(crate) fn rank(v: &str) -> Option<u8> { if v.is_empty() { Some(0) } else { VERSIONS.iter().position(|&ver| ver == v).map(|i| i as u8) } }
+pub(crate) fn target_rank(target: &str) -> Result<u8> {
+    VERSIONS.iter().position(|&ver| ver == target).map(|i| i as u8).ok_or_else(|| invalid("unknown validation target"))
+}
+pub(crate) fn version_name(rank: u8) -> &'static str { VERSIONS[rank as usize] }
+pub(crate) fn available(v: &str, target: u8) -> bool { rank(v).is_some_and(|r| r <= target) }
 pub(crate) fn namespace(prefix: &str) -> &'static str { NAMESPACES.binary_search_by_key(&prefix, |&(p, _, _)| p).map_or("", |i| NAMESPACES[i].1) }
 pub(crate) fn expanded(q: &str) -> (&'static str, &str) { let (prefix, local) = q.split_once(':').unwrap_or(("", q)); (namespace(prefix), local) }
 fn qname(id: &str) -> &str { id.rsplit('/').next().unwrap_or("") }
-fn attribute<'a>(n: &'a Node, q: &str) -> Option<&'a str> { let (uri, local) = expanded(q); n.element()?.attribute(uri, local) }
 fn ancestors(doc: &Document, id: usize) -> impl Iterator<Item = &Node> { doc.ancestors(id).expect("live ancestor").map(|id| doc.live(id)) }
-fn children(doc: &Document, id: usize) -> Vec<usize> { doc.element_children(id).expect("live parent").collect() }
+fn children(doc: &Document, id: usize) -> impl Iterator<Item = usize> + '_ { doc.element_children(id).expect("live parent") }
 fn issue(rule: &str, category: &str, node: usize, expected: impl Into<Value>, actual: impl Into<Value>, provenance: &Value) -> Value {
     json!({"rule_id":rule,"category":category,"severity":"error","node":node,"expected":expected.into(),"actual":actual.into(),
         "rule_provenance":provenance})
@@ -409,8 +411,7 @@ fn lexical(kind: &str, value: &str, gaps: &mut BTreeSet<String>) -> bool {
 }
 
 fn validator(v: &Value, value: &str, kind: &str, lexical_ok: bool, gaps: &mut BTreeSet<String>) -> bool {
-    let name = s(&v["Name"]);
-    let override_type = s(&v["Type"]);
+    let (name, override_type, args) = (s(&v["Name"]), s(&v["Type"]), arr(&v["Arguments"]));
     let kind = if override_type.is_empty() { kind }
     else if let Some(kind) = schema()["simple_types"][override_type].as_str() { kind } else {
         let definition = &schema()["enums"][override_type];
@@ -419,7 +420,7 @@ fn validator(v: &Value, value: &str, kind: &str, lexical_ok: bool, gaps: &mut BT
         return true;
     };
     if v["IsList"] == true {
-        if !arr(&v["Arguments"]).is_empty() { gaps.insert(format!("list-facets:{name}")); }
+        if !args.is_empty() { gaps.insert(format!("list-facets:{name}")); }
         return lexical(&format!("ListValue<{kind}>"), value, gaps);
     }
     if override_type.is_empty() { if !lexical_ok { return false; } }
@@ -429,10 +430,11 @@ fn validator(v: &Value, value: &str, kind: &str, lexical_ok: bool, gaps: &mut BT
             | "DoubleValue" | "SingleValue"
     );
     match name {
+        "RequiredValidator" | "OfficeVersionValidator" => return true,
         "StringValidator" => (),
         // SDK TryGetValue applies bounds only to numeric primitives, not booleans, decimals or dates.
         "NumberValidator" if numeric => (),
-        "NumberValidator" | "RequiredValidator" | "OfficeVersionValidator" => return true,
+        "NumberValidator" => return true,
         _ => { gaps.insert(format!("validator:{name}")); return true; }
     }
     let number = value.trim_matches(xml::space);
@@ -441,14 +443,16 @@ fn validator(v: &Value, value: &str, kind: &str, lexical_ok: bool, gaps: &mut BT
         else if kind == "Base64BinaryValue" { base64(value).map_or(0, |b| b.len()) }
         else { value.encode_utf16().count() }) as i128
     };
-    arr(&v["Arguments"]).iter().all(|a| {
-        let key = s(&a["Name"]);
-        let val = s(&a["Value"]);
+    args.iter().all(|a| {
+        let (key, val) = (s(&a["Name"]), s(&a["Value"]));
         if key.starts_with("Is") && val.eq_ignore_ascii_case("false") { return true; }
-        let bound = val.parse::<i128>().ok();
-        // The schema's bounds are all far below 2^53, so f64 holds them exactly.
-        let compare = |b: i128, holds: fn(Ordering) -> bool| float(number, kind == "SingleValue").and_then(|n| n.partial_cmp(&(b as f64))).is_some_and(holds);
-        match (key, bound) {
+        let compare = |b: i128, holds: fn(Ordering) -> bool| {
+            match kind {
+                "SingleValue" | "DoubleValue" => float(number, kind == "SingleValue").and_then(|n| n.partial_cmp(&(b as f64))),
+                _ => number.parse::<i128>().ok().map(|n| n.cmp(&b)),
+            }.is_some_and(holds)
+        };
+        match (key, val.parse::<i128>().ok()) {
             ("MinInclusive", Some(b)) => compare(b, Ordering::is_ge), ("MaxInclusive", Some(b)) => compare(b, Ordering::is_le),
             ("MinExclusive", Some(b)) => compare(b, Ordering::is_gt), ("MaxExclusive", Some(b)) => compare(b, Ordering::is_lt),
             ("IsPositive", _) => compare(0, Ordering::is_gt), ("IsNonNegative", _) => compare(0, Ordering::is_ge), ("MinLength", Some(b)) => length() >= b,
@@ -460,12 +464,12 @@ fn validator(v: &Value, value: &str, kind: &str, lexical_ok: bool, gaps: &mut BT
     })
 }
 
-fn applicable(v: &Value, target: &str) -> bool {
-    let version = s(&v["Version"]);
-    version.is_empty() || if v["IsInitialVersion"].as_bool().unwrap_or(false) { available(version, target) } else { version == target }
+fn applicable(v: &Value, target: u8) -> bool {
+    let ver = s(&v["Version"]);
+    ver.is_empty() || rank(ver).is_some_and(|r| if v["IsInitialVersion"].as_bool().unwrap_or(false) { r <= target } else { r == target })
 }
 
-fn check_value(kind: &str, validators: &[Value], value: &str, target: &str, gaps: &mut BTreeSet<String>) -> Vec<String> {
+fn check_value(kind: &str, validators: &[Value], value: &str, target: u8, gaps: &mut BTreeSet<String>) -> Vec<String> {
     let mut errors = Vec::new();
     let lexical_ok = lexical(kind, value, gaps);
     if !lexical_ok { errors.push("lexical".into()); }
@@ -479,13 +483,13 @@ fn check_value(kind: &str, validators: &[Value], value: &str, target: &str, gaps
         }
     }
     for branches in unions.values() {
-        if branches.iter().any(|(valid, gaps)| *valid && gaps.is_empty()) { continue; }
+        if branches.iter().any(|(valid, g)| *valid && g.is_empty()) { continue; }
         if branches.iter().any(|(valid, _)| *valid) { for (_, local) in branches { gaps.extend(local.iter().cloned()); } } else { errors.push("union".into()); }
     }
     errors
 }
 
-fn check_attr(a: &Value, value: Option<&str>, target: &str, gaps: &mut BTreeSet<String>) -> Vec<String> {
+fn check_attr(a: &Value, value: Option<&str>, target: u8, gaps: &mut BTreeSet<String>) -> Vec<String> {
     let (validators, present) = (arr(&a["Validators"]), available(s(&a["Version"]), target));
     let Some(value) = value else {
         let optional = |v: &Value| arr(&v["Arguments"]).iter().any(|arg| s(&arg["Name"]) == "IsRequired" && s(&arg["Value"]).eq_ignore_ascii_case("false"));
@@ -498,13 +502,13 @@ fn check_attr(a: &Value, value: Option<&str>, target: &str, gaps: &mut BTreeSet<
 }
 
 fn typed_descriptor(type_id: &str, property: &str) -> Result<&'static Value> {
-    let attrs = arr(&schema()["types"][type_id]["attributes"]);
-    attrs.iter().find(|a| s(&a["PropertyName"]) == property).ok_or_else(|| Error::Invalid("unknown typed attribute".into()))
+    arr(&schema()["types"][type_id]["attributes"]).iter().find(|a| s(&a["PropertyName"]) == property)
+        .ok_or_else(|| Error::Invalid("unknown typed attribute".into()))
 }
 
 fn checked_attribute(a: &Value, property: &str, value: &str, writing: bool) -> Result<()> {
     let mut gaps = BTreeSet::new();
-    let errors = check_attr(a, Some(value), "Microsoft365", &mut gaps);
+    let errors = check_attr(a, Some(value), VERSIONS.len() as u8 - 1, &mut gaps);
     if !errors.is_empty() { return Err(invalid(format!("{property}: {value:?}: {}", errors.join(", ")))); }
     if writing && !gaps.is_empty() {
         return Err(Error::Unsupported(format!("Unchecked setter constraints: {}", gaps.into_iter().collect::<Vec<_>>().join(", "))));
@@ -517,7 +521,8 @@ pub fn typed_attribute(xml: &Xml, id: usize, type_id: &str, property: &str) -> R
     let doc = xml.read()?;
     check_type(&doc, id, Some(type_id))?;
     let a = typed_descriptor(type_id, property)?;
-    let Some(value) = attribute(doc.node(id)?, s(&a["QName"])) else { return Ok(None); };
+    let (uri, local) = expanded(s(&a["QName"]));
+    let Some(value) = doc.element(id)?.attribute(uri, local) else { return Ok(None); };
     checked_attribute(a, property, value, false)?;
     Ok(Some(match boolean(s(&a["Type"]), value) { Some(true) => "true", Some(false) => "false", None => value }.into()))
 }
@@ -534,12 +539,11 @@ pub fn set_typed_attribute(xml: &Xml, id: usize, type_id: &str, property: &str, 
     })
 }
 
-fn particle_occurs(p: &Value, target: &str) -> Option<(usize, usize)> {
+fn particle_occurs(p: &Value, target: u8) -> Option<(usize, usize)> {
     let version = |o: &Value| if o["IncludeVersion"].as_bool().unwrap_or(false) { rank(s(&o["Version"])) } else { rank(s(&p["InitialVersion"])) };
     let occurs = arr(&p["Occurs"]);
     if occurs.is_empty() { return available(s(&p["InitialVersion"]), target).then_some((1, 1)); }
-    let target_rank = rank(target)?;
-    occurs.iter().filter(|o| version(o).is_some_and(|v| v <= target_rank)).max_by_key(|o| version(o))
+    occurs.iter().filter(|o| version(o).is_some_and(|v| v <= target)).max_by_key(|o| version(o))
         .map(|o| (o["Min"].as_u64().unwrap_or(0) as usize, o["Max"].as_u64().unwrap_or(0) as usize))
 }
 
@@ -564,7 +568,7 @@ impl Particle {
                 (other, _) => Term::Unsupported(other),
             }
         };
-        Self { occurs: std::array::from_fn(|i| particle_occurs(p, VERSIONS[i])), require_filter: p["RequireFilter"].as_bool().unwrap_or(false), term }
+        Self { occurs: std::array::from_fn(|i| particle_occurs(p, i as u8)), require_filter: p["RequireFilter"].as_bool().unwrap_or(false), term }
     }
 
     /// Child names grouped by the slots they fill in order, names whose slot is ambiguous, and whether other children can appear.
@@ -657,21 +661,27 @@ impl Matcher<'_> {
     }
 }
 
-fn ignorable(doc: &Document, id: usize, uri: &str) -> bool {
-    if uri.is_empty() { return false; }
-    ancestors(doc, id).filter_map(Node::element)
-        .any(|a| a.attribute(MC, "Ignorable").is_some_and(|v| v.split_whitespace().any(|prefix| a.namespace(prefix) == Some(uri))))
+fn resolve_prefix<'a>(e: &'a Element, prefix: &str) -> Option<&'a str> { e.namespace(prefix).filter(|uri| !prefix.is_empty() && !uri.is_empty()) }
+fn parse_mc_qname<'a>(e: &'a Element, token: &'a str) -> Option<(&'a str, &'a str)> {
+    let (prefix, local) = token.split_once(':')?;
+    (local == "*" || xml::is_local(local)).then(|| resolve_prefix(e, prefix).map(|uri| (uri, local)))?
 }
-fn namespace_available(uri: &str, target: &str) -> bool { !uri.is_empty() && NAMESPACES.iter().any(|&(_, u, v)| u == uri && available(v, target)) }
+/// Namespace URIs named in `e`'s `mc:Ignorable` attribute, or an error on an unbound prefix.
+pub(crate) fn mc_ignorable_uris(e: &Element) -> Result<Vec<String>> {
+    let Some(v) = e.attribute(MC, "Ignorable") else { return Ok(Vec::new()) };
+    v.split_whitespace().map(|p| resolve_prefix(e, p).map(str::to_owned).ok_or_else(|| invalid("Unbound inherited Ignorable prefix"))).collect()
+}
+
+fn ignorable(doc: &Document, id: usize, uri: &str) -> bool {
+    !uri.is_empty() && ancestors(doc, id).filter_map(Node::element)
+            .any(|a| a.attribute(MC, "Ignorable").is_some_and(|v| v.split_whitespace().any(|p| resolve_prefix(a, p) == Some(uri))))
+}
+fn namespace_available(uri: &str, target: u8) -> bool { !uri.is_empty() && NAMESPACES.iter().any(|&(_, u, v)| u == uri && available(v, target)) }
 fn process_content(doc: &Document, id: usize) -> bool {
     let name = &doc.element(id).unwrap().name;
     ancestors(doc, id).filter_map(Node::element).any(|a| {
         a.attribute(MC, "ProcessContent").is_some_and(|v| {
-            v.split_whitespace().any(|q| {
-                q.split_once(':').is_some_and(|(prefix, local)| {
-                    !prefix.is_empty() && a.namespace(prefix) == Some(name.uri.as_str()) && (local == "*" || local == name.local)
-                })
-            })
+            v.split_whitespace().any(|q| parse_mc_qname(a, q).is_some_and(|(uri, local)| uri == name.uri && (local == "*" || local == name.local)))
         })
     })
 }
@@ -684,28 +694,24 @@ fn mc_issue(issues: &mut Vec<Value>, id: usize, rule: &str, expected: &str, actu
 fn requires_prefixes(e: &Element, mut ok: impl FnMut(&str) -> bool) -> bool {
     let Some(v) = e.attribute("", "Requires") else { return false };
     let mut prefixes = v.split_whitespace().peekable();
-    prefixes.peek().is_some() && prefixes.all(|p| e.namespace(p).filter(|u| !u.is_empty()).is_some_and(&mut ok))
+    prefixes.peek().is_some() && prefixes.all(|p| resolve_prefix(e, p).is_some_and(&mut ok))
 }
 
 // SDK CompatibilityRuleAttributesValidator and AlternateContentValidator. Validation never rewrites the stored XML.
 fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
     let e = doc.element(id).unwrap();
     if e.name.uri != MC && !e.attributes.iter().any(|a| a.name.uri == MC) { return; }
-    let defined = |prefix: &str| e.namespace(prefix).filter(|uri| !prefix.is_empty() && !uri.is_empty());
     for name in ["Ignorable", "MustUnderstand"] {
-        if let Some(value) = e.attribute(MC, name).filter(|v| v.split_whitespace().any(|prefix| defined(prefix).is_none())) {
+        if let Some(value) = e.attribute(MC, name).filter(|v| v.split_whitespace().any(|p| resolve_prefix(e, p).is_none())) {
             mc_issue(issues, id, &format!("mc-{name}"), "declared namespace prefixes", value);
         }
     }
-    let local_ignorable: Vec<_> = e.attribute(MC, "Ignorable").unwrap_or("").split_whitespace().filter_map(defined).collect();
+    let local_ignorable: Vec<_> = e.attribute(MC, "Ignorable").unwrap_or("").split_whitespace().filter_map(|p| resolve_prefix(e, p)).collect();
     let directive = |name| e.attribute(MC, name).filter(|v| !v.trim().is_empty());
     for name in ["PreserveElements", "PreserveAttributes", "ProcessContent"] {
         if let Some(value) = directive(name) {
-            let valid = !local_ignorable.is_empty() && value.split_whitespace().all(|q| {
-                q.split_once(':').is_some_and(|(prefix, local)| {
-                    (local == "*" || xml::is_local(local)) && defined(prefix).is_some_and(|uri| local_ignorable.contains(&uri))
-                })
-            });
+            let valid =
+                !local_ignorable.is_empty() && value.split_whitespace().all(|q| parse_mc_qname(e, q).is_some_and(|(uri, _)| local_ignorable.contains(&uri)));
             if !valid { mc_issue(issues, id, &format!("mc-{name}"), "QNames in this element's Ignorable namespaces", value); }
         }
     }
@@ -723,9 +729,8 @@ fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
     if e.name.local == "Choice" {
         if !requires_prefixes(e, |_| true) { mc_issue(issues, id, "mc-requires", "Requires with declared prefixes", json!(e.attribute("", "Requires"))); }
     } else if e.name.local == "AlternateContent" {
-        let branches = children(doc, id);
-        let (mut choices, mut fallback, mut valid) = (0, false, !branches.is_empty());
-        for branch in branches {
+        let (mut choices, mut fallback, mut valid) = (0usize, false, true);
+        for branch in children(doc, id) {
             match doc.element(branch).unwrap().name.expanded() {
                 (MC, "Choice") => {
                     valid &= !fallback;
@@ -746,48 +751,49 @@ fn mc_validate(doc: &Document, id: usize, issues: &mut Vec<Value>) {
     }
 }
 
-fn effective(doc: &Document, id: usize, target: &str, mut report: Option<&mut Report>) -> Vec<usize> {
+fn effective(doc: &Document, id: usize, target: u8, mut report: Option<&mut Report>) -> Vec<usize> {
     let mut result = Vec::new();
     for child in children(doc, id) {
         let e = doc.element(child).unwrap();
         if e.name.expanded() == (MC, "AlternateContent") {
             if let Some(r) = &mut report { mc_validate(doc, child, &mut r.issues); }
-            let branches = children(doc, child);
-            let find = |fits: &dyn Fn(&Element) -> bool| branches.iter().copied().find(|&branch| fits(doc.element(branch).unwrap()));
-            let supported = |b: &Element| requires_prefixes(b, |uri| namespace_available(uri, target));
-            let selected = find(&|b| b.name.expanded() == (MC, "Choice") && supported(b)).or_else(|| find(&|b| b.name.expanded() == (MC, "Fallback")));
+            let (mut selected, mut fallback) = (None, None);
+            for branch in children(doc, child) {
+                let b = doc.element(branch).unwrap();
+                match b.name.expanded() {
+                    (MC, "Choice") if requires_prefixes(b, |uri| namespace_available(uri, target)) => { selected = Some(branch); break; }
+                    (MC, "Fallback") if fallback.is_none() => fallback = Some(branch), _ => ()
+                }
+            }
+            let selected = selected.or(fallback);
             if let Some(r) = &mut report {
                 r.skipped.push(json!({"reason":"unselected-mc-branches","node":child,
                     "selected":selected.map(|branch| &doc.element(branch).unwrap().name.local)}));
             }
             if let Some(branch) = selected { result.extend(effective(doc, branch, target, report.as_deref_mut())); }
-        } else if ignorable(doc, child, &e.name.uri)
-            && !schema_index().element_versions.get(&e.name.expanded()).is_some_and(|version| Some(*version) <= rank(target)) {
-                if process_content(doc, child) {
-                    if let Some(r) = &mut report { mc_validate(doc, child, &mut r.issues); }
-                    result.extend(effective(doc, child, target, report.as_deref_mut()));
-                } else if let Some(r) = &mut report { r.skipped.push(json!({"reason":"ignorable-unknown","node":child})); }
-            } else { result.push(child); }
+        } else if ignorable(doc, child, &e.name.uri) && !schema_index().element_versions.get(&e.name.expanded()).is_some_and(|&v| v <= target) {
+            if process_content(doc, child) {
+                if let Some(r) = &mut report { mc_validate(doc, child, &mut r.issues); }
+                result.extend(effective(doc, child, target, report.as_deref_mut()));
+            } else if let Some(r) = &mut report { r.skipped.push(json!({"reason":"ignorable-unknown","node":child})); }
+        } else { result.push(child); }
     }
     result
 }
 
-/// The elements whose innermost ancestors, themselves included, match `path`.
-fn path_nodes(doc: &Document, path: &[QName], target: &str) -> Vec<usize> {
-    fn visit<'a>(doc: &'a Document, id: usize, path: &[QName], target: &str, lineage: &mut Vec<(&'a str, &'a str)>, result: &mut Vec<usize>) {
-        lineage.push(doc.element(id).unwrap().name.expanded());
-        if lineage.ends_with(path) { result.push(id); }
-        for child in effective(doc, id, target, None) { visit(doc, child, path, target, lineage, result); }
-        lineage.pop();
-    }
-    let mut result = Vec::new();
-    visit(doc, doc.root, path, target, &mut Vec::new(), &mut result);
-    result
-}
 /// An attribute's value, or `None` when it is absent or empty.
 fn filled(e: &Element, (uri, local): QName) -> Option<&str> { e.attribute(uri, local).filter(|v| !v.is_empty()) }
-fn path_values<'a>(doc: &'a Document, path: &[QName], attr: QName, target: &str) -> impl Iterator<Item = &'a str> + use<'a> {
-    path_nodes(doc, path, target).into_iter().filter_map(move |id| filled(doc.element(id).unwrap(), attr))
+fn path_values<'a>(doc: &'a Document, path: &[QName], attr: QName, target: u8) -> HashSet<&'a str> {
+    fn visit<'a>(doc: &'a Document, id: usize, query: (&[QName], QName), target: u8, lineage: &mut Vec<(&'a str, &'a str)>, out: &mut HashSet<&'a str>) {
+        let e = doc.element(id).unwrap();
+        lineage.push(e.name.expanded());
+        if lineage.ends_with(query.0) { if let Some(v) = filled(e, query.1) { out.insert(v); } }
+        for child in effective(doc, id, target, None) { visit(doc, child, query, target, lineage, out); }
+        lineage.pop();
+    }
+    let mut out = HashSet::new();
+    visit(doc, doc.root, (path, attr), target, &mut Vec::new(), &mut out);
+    out
 }
 
 struct Rule { number: usize, version: u8, test: &'static str, source: &'static Value, check: Option<Check> }
@@ -832,7 +838,7 @@ pub(crate) fn reference_parts() -> HashSet<&'static str> {
 
 /// Validates one document. Each set of values that semantic rules compare is read once.
 struct Analyzer<'a> {
-    doc: &'a Document, root_name: (&'a str, &'a str), target: &'a str, target_rank: u8, dependencies: &'a HashMap<String, &'a Document>,
+    doc: &'a Document, root_name: (&'a str, &'a str), target: u8, dependencies: &'a HashMap<String, &'a Document>,
     relationships: Option<&'a HashMap<String, String>>, complete_dependencies: bool, seen: HashMap<usize, HashMap<&'a str, bool>>,
     references: HashMap<(&'static str, &'a [QName], QName), HashSet<&'a str>>, report: Report
 }
@@ -870,7 +876,7 @@ impl<'a> Analyzer<'a> {
         if let Some(particle) = schema_index().particles.get(type_id) {
             let slots: Vec<_> = children.iter().zip(types).map(|(&c, t)| Ok((t.unwrap_or(""), doc.element(c)?.name.uri.as_str()))).collect::<Result<_>>()?;
             let parent_uri = &doc.element(id)?.name.uri;
-            let mut matcher = Matcher { children: &slots, parent_uri, target: self.target_rank as usize, gaps: BTreeSet::new(), furthest: 0 };
+            let mut matcher = Matcher { children: &slots, parent_uri, target: self.target as usize, gaps: BTreeSet::new(), furthest: 0 };
             let accepted = matcher.ends(particle, &Positions::from([0])).contains(&children.len());
             if !accepted && matcher.gaps.is_empty() {
                 let at = matcher.furthest;
@@ -898,7 +904,7 @@ impl<'a> Analyzer<'a> {
             self.gap(format!("dependency:{part}"));
             return None;
         };
-        Some(self.references.entry((part, path, key)).or_insert_with(|| path_values(doc, path, key, self.target).collect()).contains(value))
+        Some(self.references.entry((part, path, key)).or_insert_with(|| path_values(doc, path, key, self.target)).contains(value))
     }
     fn check_rule(&mut self, rule: &'a Rule, e: &'a Element) -> Option<bool> {
         let check = rule.check.as_ref()?;
@@ -916,7 +922,7 @@ impl<'a> Analyzer<'a> {
     }
     fn check_semantics(&mut self, id: usize, e: &'a Element, name: (&'a str, &'a str), parent: Option<(&str, &str)>) {
         for rule in schema_index().semantics.get(&name).into_iter().flatten() {
-            if rule.version > self.target_rank || matches!(rule.check, Some(Check::Unique { parent: Some(req), .. }) if parent != Some(req)) { continue; }
+            if rule.version > self.target || matches!(rule.check, Some(Check::Unique { parent: Some(req), .. }) if parent != Some(req)) { continue; }
             let Some(valid) = self.check_rule(rule, e) else { self.gap(format!("semantic:sdk-schematron-{}", rule.number)); continue; };
             self.report.semantic_checks += 1;
             if !valid {
@@ -942,7 +948,7 @@ impl<'a> Analyzer<'a> {
             let t = &schema()["types"][type_id];
             self.report.nodes += 1;
             if !t["unresolved_base"].is_null() { self.gap(format!("source-base:{type_id}:{}", s(&t["unresolved_base"]))); }
-            if !available(s(&t["version"]), target) { self.issue("element-version", id, s(&t["version"]), target, t); }
+            if !available(s(&t["version"]), target) { self.issue("element-version", id, s(&t["version"]), version_name(target), t); }
             self.check_attributes(id, type_id, t)?;
             self.check_children(id, type_id, t, &children, &types)?;
             self.check_text(id, t)?;
@@ -955,10 +961,10 @@ impl<'a> Analyzer<'a> {
 pub fn analyze_document(
     doc: &Document, target: &str, dependencies: &HashMap<String, &Document>, relationships: Option<&HashMap<String, String>>, complete_dependencies: bool
 ) -> Result<Report> {
-    check_target(target)?;
+    let target = target_rank(target)?;
     let root_name = doc.element(doc.root)?.name.expanded();
-    Analyzer { doc, root_name, target, target_rank: rank(target).unwrap(), dependencies, relationships, complete_dependencies, seen: HashMap::new(),
-        references: HashMap::new(), report: Report::default() }.run()
+    Analyzer { doc, root_name, target, dependencies, relationships, complete_dependencies, seen: HashMap::new(), references: HashMap::new(),
+        report: Report::default() }.run()
 }
 
 pub fn analyze_tree(
